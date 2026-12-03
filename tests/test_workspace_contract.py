@@ -8,6 +8,8 @@ ROOT = Path(__file__).resolve().parents[1]
 HTML = (ROOT / "app/static/index.html").read_text(encoding="utf-8")
 JS = (ROOT / "app/static/workspace.js").read_text(encoding="utf-8")
 GROUP_JS = (ROOT / "app/static/group-evidence.js").read_text(encoding="utf-8")
+RADAR = (ROOT / "app/static/group-radar.js").read_text(encoding="utf-8")
+FOUNDATION = (ROOT / "app/static/interface-foundation.js").read_text(encoding="utf-8")
 SHELL = (ROOT / "app/static/mrz-shell.js").read_text(encoding="utf-8")
 CSS = (ROOT / "app/static/workspace.css").read_text(encoding="utf-8")
 API = (ROOT / "app/api.py").read_text(encoding="utf-8")
@@ -17,16 +19,21 @@ PEER_PRESSURE = (ROOT / "app/peer_pressure.py").read_text(encoding="utf-8")
 
 class WorkspaceContractTests(unittest.TestCase):
     def test_symbol_workspace_uses_authoritative_observation_location(self) -> None:
-        self.assertIn('detail.current_price_location || "unavailable"', JS)
-        self.assertIn('id="symbolSummaryLocationItem"', HTML)
-        self.assertIn('span:first-child.unavailable::before', CSS)
-        recent_panel = HTML.split('id="symbolRecentEvents"', 1)[1].split("</section>", 1)[0]
-        self.assertNotIn("View All", recent_panel)
+        self.assertIn("detail?.current_price_location", JS)
+        self.assertIn('id="symbolOverviewRows"', HTML)
+        self.assertIn('id="symbolTimeline"', HTML)
+        self.assertNotIn('id="symbolWorkspaceTabs"', HTML)
+
+    def test_structural_sequence_uses_authoritative_maturity_details(self) -> None:
+        self.assertIn("intelligence.recent_sequence_details", JS)
+        self.assertIn('item.maturity === "developing" ? "developing" : ""', JS)
+        self.assertIn('get(`${path}/structural-intelligence${suffix}`, signal)', JS)
+        self.assertNotIn("inferStructuralSequence", JS)
 
     def test_persistent_navigation_and_routes(self) -> None:
         for route, label in (
             ("/mrz/watchlists", "Group Radar"),
-            ("/mrz/symbols", "Symbols"),
+            ("/mrz/symbols", "Symbol Workspace"),
             ("/mrz/alert-settings", "Alert Settings"),
             ("/mrz/location-distribution", "Location Distribution"),
             ("/mrz/formation-diagnostics", "Formation Diagnostics"),
@@ -62,10 +69,11 @@ class WorkspaceContractTests(unittest.TestCase):
         self.assertIn('id="symbolContextBackLink"', HTML)
         self.assertIn("function symbolReturnNavigation()", JS)
         self.assertIn('params.get("return")', JS)
-        self.assertIn('target.origin === globalObject.location.origin', JS)
-        self.assertIn('target.pathname.startsWith("/mrz/")', JS)
-        self.assertIn("Back to Opportunity History", JS)
-        self.assertIn("Back to Opportunity Comparison", JS)
+        self.assertIn('ui.backNavigation(params.get("return"))', JS)
+        self.assertIn('url.origin !== origin', FOUNDATION)
+        self.assertIn('!url.pathname.startsWith("/mrz/")', FOUNDATION)
+        self.assertIn('"Opportunity Comparison"', FOUNDATION)
+        self.assertIn('"Group Evolution"', FOUNDATION)
         self.assertIn("configureSymbolReturnNavigation();", JS)
         self.assertIn(".symbol-context-back-link", CSS)
         mobile_rules = CSS.split("@media (max-width: 820px)", 1)[1]
@@ -75,31 +83,33 @@ class WorkspaceContractTests(unittest.TestCase):
         self.assertIn('id="eventsContextBackLink"', HTML)
         self.assertIn("function configureEventsReturnNavigation()", JS)
         self.assertIn('new URLSearchParams(globalObject.location.search).get("return")', JS)
-        self.assertIn('target.origin !== globalObject.location.origin', JS)
-        self.assertIn('!target.pathname.startsWith("/mrz/")', JS)
+        self.assertIn('ui.backNavigation(new URLSearchParams(globalObject.location.search).get("return"))', JS)
+        self.assertIn('!url.pathname.startsWith("/mrz/")', FOUNDATION)
         self.assertIn("configureEventsReturnNavigation();", JS)
         self.assertIn(".events-context-back-link", CSS)
 
     def test_docked_migration_path_excludes_parent_workspace_content(self) -> None:
-        chart_only_rules = CSS.split('body[data-chart-only="migration-path"] .workspace-sidebar', 1)[1]
-        self.assertIn('body[data-chart-only="migration-path"] #symbolRecentEvents', chart_only_rules)
-        self.assertIn('body[data-chart-only="migration-path"] #symbolAuthority', chart_only_rules)
+        self.assertIn('body[data-chart-only="migration-path"] .workspace-sidebar', CSS)
+        layout = (ROOT / "app/static/symbol-workspace.css").read_text(encoding="utf-8")
+        self.assertIn('body[data-chart-only="migration-path"] .unified-symbol > :not(.symbol-maps)', layout)
+        self.assertIn('.symbol-maps > :not(#symbolMigrationSlot)', layout)
 
     def test_group_overview_exposes_selection_sorting_and_responsive_table(self) -> None:
         self.assertNotIn('id="groupEvidenceSearch"', HTML)
         self.assertNotIn("state.search", GROUP_JS)
         self.assertIn('id="groupEvidenceSort"', HTML)
-        self.assertIn("row.classList.add(\"selected\")", GROUP_JS)
-        self.assertIn("openGroup(group.id)", GROUP_JS)
+        self.assertIn('select.value = filter', RADAR)
+        self.assertIn('onGroup: openGroup', GROUP_JS)
+        self.assertIn('options.onGroup(group.id)', RADAR)
         mobile_rules = CSS.split("@media (max-width: 820px)", 1)[1]
         self.assertIn(".radar-chart-grid", mobile_rules)
         self.assertNotIn(".group-evidence-route { display: none; }", mobile_rules)
 
     def test_attention_and_events_have_distinct_scopes(self) -> None:
-        self.assertIn("Recent tracked symbol events", HTML)
+        self.assertNotIn("Recent tracked symbol events", HTML)
         self.assertIn("Events History", SHELL)
-        self.assertIn("/api/mrz/events?limit=500", GROUP_JS)
-        self.assertIn("Group Radar remains available", GROUP_JS)
+        self.assertIn("/api/mrz/events?limit=500", JS)
+        self.assertNotIn("recentTrackedEventsToggle", GROUP_JS)
 
     def test_notification_controls_cover_scope_and_all_event_types(self) -> None:
         self.assertIn('href: "/mrz/alert-settings"', SHELL)
@@ -352,13 +362,12 @@ class WorkspaceContractTests(unittest.TestCase):
             'data-route-panel="attention"', 1
         )[0]
         self.assertIn("Group Radar", watchlists)
-        self.assertIn("Recent tracked symbol events", watchlists)
+        self.assertNotIn("Recent tracked symbol events", watchlists)
         self.assertNotIn('data-route-panel="pressure"', HTML)
         for target in (
             "groupEvidenceTitle",
             "groupEvidenceMeta",
             "groupEvidenceContent",
-            "recentTrackedEventsBody",
         ):
             self.assertIn(f'id="{target}"', watchlists)
         for window in ("24H", "5D", "20D"):
@@ -387,7 +396,9 @@ class WorkspaceContractTests(unittest.TestCase):
         self.assertIn("item.current_observed_at", JS)
         self.assertIn("item.has_new_observation", JS)
         self.assertIn('symbolLink(item.symbol, "Open details")', JS)
-        self.assertIn("Path2D", JS)
+        self.assertIn("Path2D", FOUNDATION)
+        self.assertIn("ui.drawBucketFlow", JS)
+        self.assertIn("ui.drawBucketFlow", RADAR)
         self.assertIn("isPointInStroke", JS)
         self.assertIn(".location-flow-scroll", CSS)
         self.assertIn("overflow-x: auto", CSS)

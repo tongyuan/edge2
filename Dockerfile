@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY migrations ./migrations
 COPY scripts ./scripts
+COPY tests/fixtures/stdev_cat_recovered.json ./tests/fixtures/
 RUN chmod +x scripts/*.sh scripts/*.py && chown -R edge2:edge2 /app
 
 USER edge2

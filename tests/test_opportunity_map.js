@@ -112,6 +112,28 @@ const comparisonBounds = map.comparisonTimeBounds([
 assert.equal(comparisonBounds.minimum, first, "comparison uses the earliest event from either symbol");
 assert.equal(comparisonBounds.maximum, new Date("2026-11-12T00:00:00Z").getTime(), "comparison uses one shared latest timestamp");
 
+const epoch = "08dfd61d-fe91-44ce-9b15-eb23a7a770e1";
+const checkpoint = {
+  symbol: "XCUUSD", as_of: null, as_known_at: null,
+  evidence_snapshot: { verified_checkpoint: `${epoch}:3`, chart_through: "2026-11-07T00:00:00Z" },
+  evidence_checkpoints: [`${epoch}:1`, `${epoch}:3`, `${epoch}:6`],
+  mrz_lifecycles: [{ effective_at: "2026-11-02T00:00:00Z", known_at: null, publication_no: 3 }],
+};
+assert.deepEqual(map.collectReplayCursors(checkpoint), checkpoint.evidence_checkpoints);
+assert.equal(map.cursorIndexAtOrBefore(map.collectReplayCursors(checkpoint), `${epoch}:3`), 1);
+assert.deepEqual(map.timeBounds(checkpoint, 0), {
+  minimum: Date.parse("2026-11-02T00:00:00Z"), maximum: Date.parse("2026-11-07T00:00:00Z"),
+}, "sealed chart coordinates use occurrence rather than publication order or a fabricated known time");
+global.location = { origin: "http://localhost:8792" };
+global.document = { createElement: () => ({ append() {}, setAttribute() {} }) };
+const link = new URL(map.renderCanonicalEvidenceLink(checkpoint, {
+  returnUrl: "/mrz/watchlists?group=2&as_known_at=2026-11-04T00%3A00%3A00Z",
+}).href, global.location.origin);
+assert.equal(link.searchParams.get("checkpoint"), `${epoch}:3`);
+const returnLink = new URL(link.searchParams.get("return"), global.location.origin);
+assert.equal(returnLink.searchParams.get("checkpoint"), `${epoch}:3`);
+assert.equal(returnLink.searchParams.get("as_known_at"), null);
+
 require("../app/static/opportunity-comparison.js");
 const comparison = global.edgeOpportunityComparison;
 const checkpoints = comparison.unifiedCheckpoints([

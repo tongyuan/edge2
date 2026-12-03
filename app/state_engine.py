@@ -218,6 +218,8 @@ def replay_symbol(
                     old_mrz=None,
                     new_mrz=active,
                     details={"reason": "four_observation_concentration_confirmed"},
+                    formation_event_ids=tuple(item.event_id for item in evaluation.cluster.members),
+                    decision_event_ids=tuple(item.event_id for item in route_window),
                 )
             )
             continue
@@ -270,6 +272,8 @@ def replay_symbol(
                     "old_lower_migration_boundary": str(previous.lower_migration_boundary),
                     "old_upper_migration_boundary": str(previous.upper_migration_boundary),
                 },
+                formation_event_ids=tuple(item.event_id for item in evaluation.cluster.members),
+                decision_event_ids=tuple(item.event_id for item in eligible_pool),
             )
         )
         if previous.route_owner is not active.route_owner:

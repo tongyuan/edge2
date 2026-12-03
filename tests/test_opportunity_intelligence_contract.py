@@ -43,10 +43,9 @@ class OpportunityIntelligenceContractTests(unittest.TestCase):
             '"CONFLICTING_EVIDENCE"',
             '"STRUCTURAL_DEVELOPMENT"',
             '"NOT_VERIFIED"',
-            '"not_connected"',
         ):
             self.assertIn(required, ENGINE)
-        for forbidden in ('"BUY"', '"SELL"', '"ACTION_NOW"', '"score"'):
+        for forbidden in ('"BUY"', '"SELL"', '"ACTION_NOW"', '"score"', '"ote":'):
             self.assertNotIn(forbidden, ENGINE)
 
     def test_group_radar_contains_map_replay_assessment_and_mobile_layout(self) -> None:

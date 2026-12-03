@@ -2,6 +2,7 @@
   "use strict";
 
   const derive = globalObject.edgeWorkspaceDerivations;
+  const ui = globalObject.edgeInterface;
   const state = {
     symbols: [],
     symbolPayload: null,
@@ -59,56 +60,41 @@
   }
   function symbolReturnNavigation() {
     const params = new URLSearchParams(globalObject.location.search);
-    const requestedReturn = params.get("return");
-    if (requestedReturn) {
-      try {
-        const target = new URL(requestedReturn, globalObject.location.origin);
-        if (target.origin === globalObject.location.origin && target.pathname.startsWith("/mrz/")) {
-          return {
-            href: `${target.pathname}${target.search}${target.hash}`,
-            label: target.searchParams.get("compare") === "maps"
-              ? "← Back to Opportunity Comparison"
-              : "← Back to Opportunity History",
-          };
-        }
-      } catch (_error) {
-        // Ignore malformed return targets and use the contextual fallback below.
-      }
-    }
+    const navigation = ui.backNavigation(params.get("return"));
+    if (navigation) return navigation;
     if (params.get("from") !== "watchlists") return null;
     const target = new URL("/mrz/watchlists", globalObject.location.origin);
     target.searchParams.set("group", params.get("group") || "all");
     target.searchParams.set("window", params.get("window") || "24H");
     const symbol = params.get("symbol");
     const replayTimestamp = params.get("as_known_at");
+    const checkpoint = params.get("checkpoint");
     if (symbol) target.searchParams.set("symbol", symbol);
-    if (replayTimestamp) target.searchParams.set("as_known_at", replayTimestamp);
+    if (checkpoint) target.searchParams.set("checkpoint", checkpoint);
+    else if (replayTimestamp) target.searchParams.set("as_known_at", replayTimestamp);
     return { href: `${target.pathname}${target.search}`, label: "← Back to Opportunity History" };
   }
   function configureSymbolReturnNavigation() {
     const link = $("#symbolContextBackLink");
     if (!link || routeName() !== "symbols") return;
     const navigation = symbolReturnNavigation();
-    link.hidden = !navigation;
-    if (!navigation) return;
-    link.href = navigation.href;
-    link.textContent = navigation.label;
-    link.setAttribute("aria-label", navigation.label.replace("← ", ""));
-    link.title = navigation.label.replace("← ", "");
+    link.hidden = false;
+    const kind = new URLSearchParams(globalObject.location.search).get("event_kind");
+    const fromInbox = navigation?.label === "← Back to Inbox"
+      && ["BULLISH_MSS", "BEARISH_MSS"].includes(kind);
+    link.href = fromInbox || navigation?.href.startsWith("/mrz/watchlists")
+      ? navigation.href : "/mrz/watchlists?group=all&window=24H";
+    link.textContent = fromInbox ? navigation.label : "← Back to Group Radar";
+    link.setAttribute("aria-label", fromInbox ? "Back to Inbox" : "Back to Group Radar");
   }
   function configureEventsReturnNavigation() {
     const link = $("#eventsContextBackLink");
     if (!link || routeName() !== "events") return;
-    const requestedReturn = new URLSearchParams(globalObject.location.search).get("return");
-    if (!requestedReturn) return;
-    try {
-      const target = new URL(requestedReturn, globalObject.location.origin);
-      if (target.origin !== globalObject.location.origin || !target.pathname.startsWith("/mrz/")) return;
-      link.href = `${target.pathname}${target.search}${target.hash}`;
-      link.hidden = false;
-    } catch (_error) {
-      link.hidden = true;
-    }
+    const navigation = ui.backNavigation(new URLSearchParams(globalObject.location.search).get("return"));
+    link.hidden = !navigation;
+    if (!navigation) return;
+    link.href = navigation.href;
+    link.textContent = navigation.label;
   }
   function activateRoute() {
     const route = routeName();
@@ -491,15 +477,41 @@
     badge.hidden = attention.length === 0;
   }
 
-  function renderSymbolOptions() {
-    const select = $("#symbolSelect");
-    select.replaceChildren(new Option("Select a symbol", ""), ...state.symbols.map((item) => new Option(item.symbol, item.symbol)));
-    const symbol = new URLSearchParams(globalObject.location.search).get("symbol") || "";
-    if (symbol && state.symbols.some((item) => item.symbol === symbol)) {
-      select.value = symbol;
-      loadSymbolDetail(symbol);
-    }
+  function originatingSymbolGroup(context) {
+    const origin = ui.relativePath(context.get("return"));
+    const returnParams = origin && new URL(origin, globalObject.location.origin);
+    if (returnParams?.pathname !== "/mrz/watchlists" && context.get("from") !== "watchlists") return null;
+    const id = context.get("group") || returnParams?.searchParams.get("expand");
+    return state.groups.find((group) => String(group.id) === id
+      && (!context.has("symbol") || group.members.includes(context.get("symbol")))) || null;
   }
+
+  function renderSymbolOptions() {
+    if (routeName() !== "symbols") return;
+    const select = $("#symbolSelect");
+    const context = new URLSearchParams(globalObject.location.search);
+    const group = originatingSymbolGroup(context);
+    let members = [...(group?.members || state.symbols.map((item) => item.symbol))];
+    if (group) {
+      const origin = new URL(ui.relativePath(context.get("return")) || "/mrz/watchlists", globalObject.location.origin);
+      const sort = origin.searchParams.get("member_sort");
+      if (sort === "symbol") members.sort((a, b) => a.localeCompare(b));
+      const key = ui.groupMemberOrderKey(group, context.get("window"), sort);
+      try {
+        const order = JSON.parse(globalObject.sessionStorage.getItem(key));
+        if (Array.isArray(order) && order.length === members.length
+          && new Set(order).size === members.length && members.every((member) => order.includes(member))) members = order;
+      } catch { /* saved group order is an optional navigation preference */ }
+    }
+    $("#symbolPickerLabel").textContent = group ? "Group Member" : "Tracked instrument";
+    select.replaceChildren(...(group ? [] : [new Option("Select a symbol", "")]),
+      ...members.map((member) => new Option(member, member)));
+    const symbol = context.get("symbol") || "";
+    if (symbol && !members.includes(symbol)) select.add(new Option(symbol, symbol));
+    select.value = symbol;
+    loadSymbolDetail(symbol);
+  }
+
   function currentPressureLabel(direction, evidence = {}) {
     const count = Number(evidence.recent_pressure_observation_count
       ?? (evidence.recent_sequence || []).length);
@@ -537,78 +549,12 @@
     return lower == null || upper == null ? "—" : `${formatPrice(lower)} – ${formatPrice(upper)}`;
   }
 
-  function historyTimestamp(value) {
-    const time = element("time", "", "—");
-    const date = value ? new Date(value) : null;
-    if (date && Number.isFinite(date.getTime())) {
-      time.dateTime = value;
-      time.textContent = exactTime(value);
-    }
-    return time;
-  }
-
-  function renderSymbolHistoryRows(target, rows, emptyMessage) {
-    const body = $(target);
-    if (!rows.length) {
-      const row = element("tr", "");
-      const cell = element("td", "symbol-history-empty", emptyMessage);
-      cell.colSpan = body.parentElement.tHead.rows[0].cells.length;
-      row.append(cell);
-      body.replaceChildren(row);
-      return;
-    }
-    body.replaceChildren(...rows.map((values) => {
-      const row = element("tr", "");
-      values.forEach((value) => {
-        const cell = element("td", "");
-        cell.append(value);
-        row.append(cell);
-      });
-      return row;
-    }));
-  }
-
-  function renderSymbolHistory(history) {
-    const migrations = history?.migrations || [];
-    const states = history?.states || [];
-    const nearMisses = history?.near_misses || [];
-    const structuralDevelopments = history?.structural_developments || [];
+  function renderSymbolHistory(history, symbol, options = {}) {
     globalObject.edgeMigrationPath?.setData({
-      symbol: $("#detailSymbol")?.textContent || "",
-      migrations,
-      states,
-      developments: structuralDevelopments,
-      formatPrice,
-      exactTime,
+      symbol, migrations: history?.migrations || [], states: history?.states || [],
+      developments: history?.structural_developments || [], checkpoint: history?.evidence_snapshot?.verified_checkpoint,
+      formatPrice, exactTime, ...options,
     });
-
-    renderSymbolHistoryRows("#symbolNearMissRows", nearMisses.map((item, index) => [
-      String(nearMisses.length - index),
-      element("span", "symbol-history-pill history-event", "Near Miss"),
-      symbolRange(item.candidate_lower, item.candidate_upper),
-      formatPrice((Number(item.candidate_lower) + Number(item.candidate_upper)) / 2),
-      element("span", `symbol-history-pill history-route ${item.route === "STR" ? "str" : "btd"}`, item.route),
-      element("strong", "history-deviation", `${Number(item.deviation_pct).toFixed(2)}%`),
-      element("span", "symbol-history-pill history-shortfall", `+${Number(item.shortfall_pp).toFixed(2)} pp`),
-      historyTimestamp(item.observed_at),
-    ]), history ? "No recorded near misses for this symbol." : "Near Miss History is unavailable.");
-
-    const recentTarget = $("#symbolRecentEventRows"); recentTarget.replaceChildren();
-    const recent = [
-      ...migrations.map((item) => ({ label: "MRZ Migration", at: item.observed_at, tone: "migration" })),
-      ...nearMisses.map((item) => ({ label: `Near Miss (${Number(item.deviation_pct).toFixed(2)}%)`, at: item.observed_at, tone: "near" })),
-    ].sort((left, right) => new Date(right.at) - new Date(left.at)).slice(0, 4);
-    recent.forEach((item) => {
-      const row = element("li", item.tone);
-      row.append(
-        element("i", "", item.tone === "migration" ? "»" : "○"),
-        element("strong", "", item.label),
-        historyTimestamp(item.at),
-      );
-      recentTarget.append(row);
-    });
-    if (!recent.length) recentTarget.append(element("li", "empty", "No recent MRZ or Near Miss events."));
-
   }
 
   function humanStructuralDevelopment(development) {
@@ -618,59 +564,122 @@
     return `${names[development.type] || development.type} · ${maturity}`;
   }
 
-  function renderSymbolStructuralIntelligence(detail, intelligence) {
-    const locationKey = detail.current_price_location || "unavailable";
-    const location = locationLabels[locationKey] || "Unavailable";
-    const active = detail.mrz_status === "active";
-    const locationItem = $("#symbolSummaryLocationItem");
-    locationItem.classList.remove("discount", "equilibrium", "premium", "unavailable");
-    locationItem.classList.add(
-      locationKey.includes("discount") ? "discount"
-        : locationKey.includes("premium") ? "premium"
-          : locationKey === "at_eqm" ? "equilibrium" : "unavailable",
-    );
-    $("#symbolSummaryLocation").textContent = location;
-    $("#symbolSummaryMrz").textContent = active
-      ? `${symbolRange(detail.core_mrz_lower, detail.core_mrz_upper)} (${detail.route_owner || "—"})`
-      : "No active MRZ";
-    $("#symbolSummaryStructure").textContent = intelligence.migration_structure_label || "Undetermined";
-    $("#symbolSummaryHypothesis").textContent = intelligence.route_hypothesis_label || "Unresolved";
-    $("#symbolSummaryDevelopment").textContent = humanStructuralDevelopment(intelligence.latest_development);
-    $("#symbolBreadcrumb").textContent = `Symbols  ›  ${detail.symbol || $("#detailSymbol")?.textContent || ""}`;
-    $("#symbolHeaderName").textContent = detail.symbol || $("#detailSymbol")?.textContent || "Symbol";
-    $("#symbolHeaderStatus").hidden = false;
-    $("#symbolHeaderStatus").textContent = active ? "● MRZ ACTIVE" : "NO ACTIVE MRZ";
-    $("#symbolHeaderStatus").classList.toggle("is-active", active);
-    $("#symbolHeaderSubtitle").hidden = true;
-    $(".symbol-picker").hidden = true;
-    const overviewRows = $("#symbolOverviewRows"); overviewRows.replaceChildren();
-    const evidenceLabel = intelligence.evidence_state === "developing" ? "Developing (early)" : intelligence.evidence_state === "established" ? "Established" : intelligence.evidence_state === "mixed" ? "Mixed evidence" : "Insufficient history";
-    [
-      ["IPDA Location", location],
-      ["Active MRZ (Route)", active ? `${symbolRange(detail.core_mrz_lower, detail.core_mrz_upper)} (${detail.route_owner || "—"})` : "No active MRZ"],
-      ["Migration Structure", intelligence.migration_structure_label || "Undetermined"],
-      ["Route Hypothesis", intelligence.route_hypothesis_label || "Unresolved"],
-      ["Latest Development", humanStructuralDevelopment(intelligence.latest_development)],
-      ["Opportunity Evidence", evidenceLabel],
-    ].forEach(([label, value]) => overviewRows.append(element("dt", "", label), element("dd", "", value)));
-    $("#symbolDetectorVersion").textContent = intelligence.detector_version || "—";
-    const rows = $("#symbolStructuralContextRows");
-    rows.replaceChildren();
-    const evidenceLabels = {
-      developing: "Developing evidence",
-      established: "Established structural evidence",
-      mixed: "Mixed structural evidence",
-      insufficient: "Insufficient history",
+  function renderSymbolStructuralIntelligence(detail, intelligence, opportunity, symbol) {
+    const profile = state.symbols.find((item) => item.symbol === symbol);
+    const location = detail?.current_price_location;
+    const badges = { deep_discount: "DD", shallow_discount: "SD", at_eqm: "E", shallow_premium: "SP", deep_premium: "DP" };
+    const fullLocation = location === "at_eqm" ? "Equilibrium" : locationLabels[location];
+    const ipda = badges[location] ? element("span", `symbol-data-badge location-${location}`, badges[location]) : null;
+    if (ipda) ipda.title = fullLocation;
+    const locationValue = element("span", "");
+    if (ipda) locationValue.append(ipda, " ");
+    locationValue.append(fullLocation || "Unavailable");
+    const active = detail?.mrz_status === "active";
+    const range = element("span", "");
+    if (active) {
+      range.append(element("span", "symbol-data-badge", detail.route_owner || "Owner unavailable"),
+        element("span", "symbol-data-line", symbolRange(detail.core_mrz_lower, detail.core_mrz_upper)));
+      if (detail.core_mrz_lower != null && detail.core_mrz_upper != null) {
+        range.append(element("span", "symbol-data-line", `Mid ${formatPrice(detail.core_mrz_midpoint ?? (Number(detail.core_mrz_lower) + Number(detail.core_mrz_upper)) / 2)}`));
+      }
+    } else range.textContent = detail ? "No active MRZ" : "Unavailable";
+    const coverage = opportunity?.coverage?.status;
+    const qualified = coverage === "verified_active" ? opportunity.current_opportunity : null;
+    const currentOpportunity = qualified && ["BUY", "SELL"].includes(qualified.direction)
+      ? element("span", `symbol-data-badge tone-${qualified.direction.toLowerCase()}`, qualified.direction)
+      : coverage === "verified_inactive" ? "No active opportunity"
+        : coverage === "warming_up" ? "Warming up"
+          : coverage === "reconciliation" ? "Requires reconciliation" : "Unavailable";
+    const name = element("span", "", symbol);
+    const displayName = detail?.instrument_name || profile?.instrument_name || profile?.display_name || profile?.name;
+    if (displayName && displayName !== symbol) name.append(element("span", "symbol-data-line", displayName));
+    const populate = (target, fields) => $(target).replaceChildren(...fields.map(([term, value]) => {
+      const group = element("div", "");
+      const description = element("dd", "");
+      description.append(value);
+      group.append(element("dt", "", term), description);
+      return group;
+    }));
+    populate("#symbolOverviewRows", [["Instrument", name], ["IPDA Location", locationValue],
+      ["Active MRZ", range], ["Opportunity", currentOpportunity]]);
+    const sequence = element("span", "symbol-sequence");
+    const entries = intelligence.recent_sequence_details?.length ? intelligence.recent_sequence_details
+      : (intelligence.recent_sequence || []).map((type) => ({ type }));
+    for (const item of entries) {
+      const badge = element("span", `symbol-data-badge ${item.maturity === "developing" ? "developing" : ""}`, item.type);
+      badge.title = humanStructuralDevelopment(item);
+      sequence.append(badge);
+    }
+    populate("#symbolStructuralContextRows", [["Migration Structure", intelligence.migration_structure_label || "Unavailable"],
+      ["Recent Structural Sequence", entries.length ? sequence : "No qualified pivots"],
+      ["Latest Structural Development", humanStructuralDevelopment(intelligence.latest_development)]]);
+  }
+
+  function configureSymbolHeader(context, symbol) {
+    const group = originatingSymbolGroup(context);
+    const navigation = symbolReturnNavigation();
+    $("#symbolHeaderName").textContent = symbol ? `${symbol} — Symbol Workspace` : "Symbol Workspace";
+    ui.breadcrumbs($("#symbolBreadcrumb"), group && navigation ? [
+      { label: "Group Radar", href: navigation.href },
+      { label: `${group.name} (${group.members.length})` },
+      { label: "Symbol Workspace" },
+    ] : [{ label: "Symbol Workspace" }]);
+    configureSymbolReturnNavigation();
+  }
+
+  async function pinNativeMrzReference(symbol, context, signal) {
+    const checkpoint = context.get("checkpoint");
+    const originKey = context.get("event");
+    const kind = context.get("event_kind");
+    if (!checkpoint || !originKey || context.has("evidence_id") || !["MRZ_ACTIVATED", "MRZ_MIGRATED"].includes(kind)) return;
+    const params = new URLSearchParams({ checkpoint, kind, native_key: originKey });
+    const response = await fetch(`/api/symbols/${encodeURIComponent(symbol)}/canonical-evidence?${params}`,
+      { signal, cache: "no-store" });
+    if (!response.ok) throw new Error("The canonical evidence checkpoint is unavailable.");
+    const evidence = await response.json();
+    if (signal.aborted) return;
+    if (checkpoint !== "latest" && evidence.checkpoint !== checkpoint) throw new Error("Evidence checkpoint mismatch.");
+    const [record] = evidence.records;
+    const changes = { checkpoint: evidence.checkpoint };
+    if (evidence.records.length === 1 && evidence.native_key === originKey && record.kind === kind) {
+      for (const key of ["instrument_id", "evidence_id", "version_id"]) changes[key] = record[key];
+    }
+    Object.entries(changes).forEach(([key, value]) => context.set(key, value));
+    ui.visit(ui.updatePath(ui.currentPath(), changes), { replace: true });
+  }
+
+  function configureSymbolMapSplit() {
+    const maps = $("#symbolMaps");
+    const boundary = $("#symbolMapsBoundary");
+    const preference = "edge.symbol-workspace.map-split";
+    const enabled = globalObject.matchMedia("(min-width: 731px) and (pointer: fine)");
+    const apply = (value) => {
+      const ratio = Math.round(Math.min(70, Math.max(38, value)));
+      maps.style.setProperty("--symbol-map-split", `${ratio}%`);
+      return ratio;
     };
-    [
-      ["Migration Structure", intelligence.migration_structure_label || "Undetermined"],
-      ["Recent Structural Sequence", (intelligence.recent_sequence || []).join(" → ") || "No qualified pivots"],
-      ["Route Hypothesis", intelligence.route_hypothesis_label || "Unresolved"],
-      ["Latest Structural Development", humanStructuralDevelopment(intelligence.latest_development)],
-      ["Evidence Status", evidenceLabels[intelligence.evidence_state] || intelligence.evidence_state || "Unavailable"],
-    ].forEach(([label, value]) => {
-      rows.append(element("dt", "", label), element("dd", "", value));
+    try {
+      const saved = globalObject.localStorage.getItem(preference);
+      if (saved && Number.isFinite(Number(saved))) apply(Number(saved));
+    } catch { /* optional preference */ }
+    let drag;
+    boundary.addEventListener("pointerdown", (event) => {
+      if (!enabled.matches || event.button !== 0) return;
+      event.preventDefault();
+      drag = { id: event.pointerId, box: maps.getBoundingClientRect() };
+      boundary.setPointerCapture(event.pointerId);
     });
+    boundary.addEventListener("pointermove", (event) => {
+      if (drag?.id === event.pointerId) drag.ratio = apply(100 * (event.clientX - drag.box.left) / drag.box.width);
+    });
+    const finish = (event) => {
+      if (drag?.id !== event.pointerId) return;
+      try { if (drag.ratio) globalObject.localStorage.setItem(preference, String(drag.ratio)); }
+      catch { /* optional preference */ }
+      drag = null;
+    };
+    boundary.addEventListener("pointerup", finish);
+    boundary.addEventListener("pointercancel", finish);
   }
 
   async function loadSymbolDetail(symbol) {
@@ -679,49 +688,196 @@
     symbolDetailRequest = request;
     const status = $("#symbolEmpty");
     const panel = $("#symbolDetail");
+    const context = new URLSearchParams(globalObject.location.search);
+    const chartOnly = context.get("chart_only") === "1";
+    configureSymbolHeader(context, symbol);
+    document.body.classList.remove("opportunity-map-maximized");
     panel.hidden = true;
     status.hidden = false;
-    status.textContent = symbol ? `Loading ${symbol}…` : "Select a symbol from this page, a watchlist, or Attention.";
+    status.textContent = symbol ? `Loading ${symbol}…` : "Select a tracked instrument.";
+    $("#symbolHeaderSubtitle").hidden = true;
+    const unified = { replay: $("#symbolReplay"), selected: $("#symbolSelectedEvidence"), timeline: $("#symbolTimeline") };
+    const target = $("#symbolMapPanel");
+    for (const slot of [target, ...Object.values(unified)]) slot.replaceChildren();
     if (!symbol) return;
 
+    const api = globalObject.edgeSymbolInvestigation;
+    const map = globalObject.edgeOpportunityMap;
     const path = `/api/symbols/${encodeURIComponent(symbol)}`;
-    const options = { cache: "no-store", signal: request.signal };
-    const fetchJson = async (url) => {
-      const response = await fetch(url, options);
-      if (!response.ok) throw new Error(`Unable to load ${symbol}.`);
+    const mapPath = `/api/opportunities/${encodeURIComponent(symbol)}`;
+    const get = async (url, signal = request.signal, optional = false) => {
+      const response = await fetch(url, { cache: "no-store", signal });
+      if (optional && !response.ok) return null;
+      if (!response.ok) throw new Error(`Evidence for ${symbol} is unavailable in this scope.`);
       return response.json();
     };
-    try {
-      const [detail, history, intelligence] = await Promise.all([
-        fetchJson(path),
-        fetchJson(`${path}/history`).catch(() => null),
-        fetchJson(`${path}/structural-intelligence`),
-      ]);
-      if (request.signal.aborted) return;
-
-      const active = detail.mrz_status === "active";
-      $("#symbolAuthority").hidden = false;
-      $("#symbolMigrationHistory").hidden = false;
-      $("#detailSymbol").textContent = symbol;
-      $("#detailStatus").textContent = active ? "● MRZ ACTIVE" : "NO ACTIVE MRZ";
-      $("#detailStatus").classList.toggle("is-active", active);
-      $("#detailRangeLabel").hidden = !active;
-      $("#detailRange").textContent = active ? symbolRange(detail.core_mrz_lower, detail.core_mrz_upper) : "No current authority";
-      $("#detailMeta").replaceChildren();
-      if (active) {
-        $("#detailMeta").append(
-          element("span", "", `Route · ${detail.route_owner || "—"}`),
-          element("span", "", `Activated · ${exactTime(detail.activated_at)}`),
-          element("span", "", `MRZ Location · ${locationLabels[detail.structural_location] || "—"}`),
-        );
+    const requireScope = (checkpoint, payloads) => {
+      if (!checkpoint) return;
+      const expectedInstrument = context.get("instrument_id") || payloads[0]?.evidence_snapshot?.instrument_id;
+      if (payloads.some((payload) => payload?.evidence_snapshot?.verified_checkpoint !== checkpoint
+        || (expectedInstrument && payload.evidence_snapshot.instrument_id !== expectedInstrument))) {
+        throw new Error("Evidence checkpoint or instrument mismatch.");
       }
-      renderSymbolStructuralIntelligence(detail, intelligence);
-      renderSymbolHistory(history);
-      globalObject.edgeMigrationPath?.setStructuralIntelligence?.(intelligence);
-      status.hidden = true;
-      panel.hidden = false;
-    } catch {
-      if (!request.signal.aborted) status.textContent = `Unable to load ${symbol}.`;
+    };
+    const pinned = (checkpoint, legacy) => checkpoint ? `?${new URLSearchParams({ checkpoint })}`
+      : legacy ? `?${new URLSearchParams({ as_known_at: legacy })}` : "";
+    try {
+      if (chartOnly) {
+        const checkpoint = context.get("checkpoint");
+        const legacy = context.get("as_known_at");
+        const suffix = pinned(checkpoint, legacy);
+        const [history, intelligence] = await Promise.all([get(`${path}/history${suffix}`), get(`${path}/structural-intelligence${suffix}`)]);
+        if (request.signal.aborted) return;
+        requireScope(checkpoint === "latest" ? history.evidence_snapshot.verified_checkpoint : checkpoint, [history, intelligence]);
+        panel.hidden = false;
+        status.hidden = true;
+        renderSymbolHistory(history, symbol, { intelligence, legacyTime: legacy });
+        return;
+      }
+
+      await pinNativeMrzReference(symbol, context, request.signal);
+      if (request.signal.aborted) return;
+      const initialCheckpoint = context.get("checkpoint");
+      const legacyMode = !initialCheckpoint && context.has("as_known_at");
+      let listing;
+      let loadFirst = true;
+      let selectState;
+      const selectMigration = (record) => selectState?.({ canonical_event_id: record.event_key });
+      let legacyNavigation;
+      const load = async (cursor, signal) => {
+        const current = cursor === "current";
+        if (!listing || current) {
+          const params = initialCheckpoint && !current ? `?${new URLSearchParams({ checkpoint: initialCheckpoint })}` : "";
+          listing = await get(`${path}/evidence-checkpoints${params}`, signal, !initialCheckpoint || current) || {};
+        }
+        const checkpoint = cursor === "latest" ? listing.selected : cursor.includes("T") || current ? null : cursor;
+        if (cursor === "latest" && !checkpoint) throw new Error("The selected evidence checkpoint is unavailable.");
+        const legacyTime = checkpoint || current ? null : cursor;
+        const detail = await get(`${mapPath}${pinned(checkpoint, legacyTime)}`, signal);
+        if (legacyMode && !legacyNavigation) {
+          const latest = current ? detail : await get(mapPath, signal, true);
+          legacyNavigation = latest ? map.collectReplayCursors(latest).filter(Boolean) : [];
+        }
+        const boundary = checkpoint ? null : detail.as_known_at || legacyTime;
+        if (!checkpoint && !boundary) throw new Error("The native evidence cutoff is unavailable.");
+        const suffix = pinned(checkpoint, boundary);
+        const seal = checkpoint || (current ? listing.selected : null);
+        const [history, intelligence, opportunity, sealedHistory] = await Promise.all([
+          get(`${path}/history${suffix}`, signal),
+          get(`${path}/structural-intelligence${suffix}`, signal),
+          seal ? get(`${path}/opportunity-evidence${pinned(seal)}`, signal, true) : null,
+          current && seal ? get(`${path}/history${pinned(seal)}&native_references=true`, signal, true) : null,
+        ]);
+        requireScope(checkpoint, [detail, history, intelligence]);
+        const evidenceInstrument = history.evidence_snapshot?.instrument_id || sealedHistory?.evidence_snapshot?.instrument_id;
+        const scopedOpportunity = opportunity?.checkpoint === seal
+          && (!evidenceInstrument || opportunity.canonical_instrument_id === evidenceInstrument) ? opportunity : null;
+        // Legacy Near Miss snapshots can be revised after formation and are not certified at an earlier boundary.
+        const exportDetail = { ...detail };
+        if (!current) detail.near_miss_events = [];
+        detail.structural_intelligence = intelligence;
+        const model = api.create(detail, current ? history : { ...history, near_misses: [] }, scopedOpportunity, sealedHistory);
+        detail.mrz_lifecycles = model.mrz.filter((event) => event.zoneAvailable);
+        if (current) detail.near_miss_events = model.near;
+        const observations = detail.observations || [];
+        const lastLocation = observations.at(-1)?.ipda_location;
+        const active = model.current;
+        const symbolContext = history.symbol_context || {
+          mrz_status: active ? "active" : "inactive", core_mrz_lower: active?.lower_bound,
+          core_mrz_upper: active?.upper_bound, core_mrz_midpoint: active?.price, route_owner: active?.route,
+          current_price_location: lastLocation,
+        };
+        const requested = loadFirst && ["event", "evidence_id", "version_id", "development"].some((item) => context.has(item))
+          ? { event: context.get("event"), kind: context.get("event_kind"), development: context.get("development"),
+              evidenceId: context.get("evidence_id"), versionId: context.get("version_id") } : null;
+        if ((requested?.evidenceId || requested?.versionId) && checkpoint
+          && !["BULLISH_MSS", "BEARISH_MSS"].includes(requested.kind) && !api.resolve(model, requested)) {
+          const refParams = new URLSearchParams({ checkpoint });
+          if (requested.evidenceId) refParams.set("evidence_id", requested.evidenceId);
+          if (requested.versionId) refParams.set("version_id", requested.versionId);
+          const exact = await get(`${path}/canonical-evidence?${refParams}`, signal, true);
+          const [record] = exact?.records || [];
+          if (record && exact.records.length === 1 && exact.checkpoint === checkpoint && record.instrument_id === evidenceInstrument
+            && (!requested.evidenceId || record.evidence_id === requested.evidenceId) && (!requested.versionId || record.version_id === requested.versionId)) {
+            model.rows.push({ symbol, canonical_event_id: `version:${record.version_id}`, event_type: record.kind,
+              evidence_id: record.evidence_id, version_id: record.version_id, effective_at: record.occurred_at,
+              publication_no: record.publication_no, verification: record.verification, effect: record.effect,
+              capture_origin: record.capture_origin, category: "reference",
+              historicalVersion: true });
+          }
+        }
+        if (signal.aborted || request.signal.aborted) throw new DOMException("Superseded evidence request", "AbortError");
+        loadFirst = false;
+        const cursors = !legacyMode && listing.checkpoints?.length ? listing.checkpoints : [...new Set([
+          ...map.collectReplayCursors(detail).filter(Boolean), ...(legacyNavigation || []),
+          ...(legacyTime ? [legacyTime] : []),
+        ])].sort((a, b) => Date.parse(a) - Date.parse(b));
+        const scope = checkpoint || legacyTime || cursor;
+        const caption = checkpoint ? `${ui.verification(history.evidence_snapshot)}. Near Miss is outside checkpoint scope.`
+          : legacyTime ? `Reconstructed through ${exactTime(boundary)}. Historical publication and Near Miss are unavailable.`
+            : "Current native evidence and available sealed MSS and opportunity records. Current Near Miss history is included.";
+        const frame = { detail, history, model, intelligence, opportunity: scopedOpportunity, symbolContext, requested, scope,
+          checkpoint, legacyTime, caption: legacyTime && detail.stdev?.coverage?.not_supplied
+            ? `${caption} Some observations at this boundary have no known STDEV evidence.` : caption,
+          exportDetail, aliases: sealedHistory?.native_mrz_references, cursors: [...cursors, "current"], instrument: evidenceInstrument };
+        return frame;
+      };
+
+      const zones = globalObject.edgeZoneMapping;
+      const mappingActions = zones.controls(symbol, (url, optional) => get(url, request.signal, optional),
+        () => !request.signal.aborted);
+
+      const range = context.get("map_range");
+      await map.renderInvestigation(target, {
+        unified, mappingActions: mappingActions.element, signal: request.signal, groupId: originatingSymbolGroup(context)?.id, window: context.get("window"),
+        initialRangeDays: range === null ? (context.has("event") ? 0 : 90) : Number(range),
+        onRangeChange: (days) => ui.visit(ui.updatePath(ui.currentPath(), { map_range: days }), { replace: true }),
+        investigation: {
+          initialCursor: initialCheckpoint || context.get("as_known_at") || "current",
+          load,
+          render(frame, select) {
+            selectState = select;
+            const ticker = zones.tickerIdentity(symbol, frame.exportDetail);
+            mappingActions.setContext(frame.exportDetail, frame.scope !== "current");
+            if (frame.scope !== "current") {
+              frame.caption += " Copy Selected uses replay evidence. Copy Mapping uses the latest available evidence.";
+            }
+            frame.mappingScope = zones.readScope(frame.exportDetail, {
+              instrument: { symbol, id: frame.instrument }, ticker, checkpoint: frame.checkpoint,
+              legacyTime: frame.legacyTime, aliases: frame.aliases, history: frame.history,
+              intelligence: frame.intelligence, opportunity: frame.opportunity,
+            });
+            renderSymbolStructuralIntelligence(frame.symbolContext, frame.intelligence, frame.opportunity, symbol);
+            panel.hidden = false;
+            status.hidden = true;
+            renderSymbolHistory(frame.history, symbol, { intelligence: frame.intelligence, legacyTime: frame.legacyTime,
+              onSelection: selectMigration, autoShow: true });
+          },
+          selectedMapping(frame, event) {
+            if (event?.category === "STDEV") return null;
+            if (event?.category === "MSS" && event.checkpoint
+              && frame.opportunity?.mss_history?.some((item) => item.mss_id === event.mss_id)) {
+              return { copy: () => zones.loadSelectedMss(symbol, event,
+                (url) => get(url, request.signal), frame.mappingScope) };
+            }
+            const zone = zones.selectedZone(frame.mappingScope, event);
+            return zone ? { zone, copy: () => zones.serialize(frame.mappingScope, { record: zone, event }) } : null;
+          },
+          select(frame, event, reveal) {
+            globalObject.edgeMigrationPath?.showInvestigationSelection(event, reveal);
+            const pinnedContext = frame.checkpoint ? frame.instrument : null;
+            ui.visit(ui.updatePath(ui.currentPath(), {
+              checkpoint: frame.checkpoint, as_known_at: frame.legacyTime,
+              event: event?.canonical_event_id, event_kind: event?.event_type,
+              evidence_id: event?.evidence_id, version_id: event?.version_id, instrument_id: pinnedContext,
+              development: event?.development_id,
+            }), { replace: true });
+          },
+        },
+      });
+      if (!request.signal.aborted && !context.has("event") && !context.has("evidence_id")) ui.restoreScroll();
+    } catch (error) {
+      if (!request.signal.aborted) status.replaceChildren(ui.status("error", error.message || `Unable to load ${symbol}.`));
     }
   }
 
@@ -835,38 +991,8 @@
     $("#locationFlowSame").textContent = String(report.totals.unchanged);
     $("#locationFlowHigher").textContent = String(report.totals.higher);
     const canvas = $("#locationFlowCanvas");
-    const context = canvas.getContext("2d");
-    context.clearRect(0, 0, canvas.width, canvas.height);
-    context.fillStyle = "#0b0f14"; context.fillRect(0, 0, canvas.width, canvas.height);
-    const displayBuckets = [...report.buckets].reverse();
-    const rowY = new Map(displayBuckets.map((bucket, index) => [bucket.key, 76 + index * 61]));
-    const leftX = 26; const rightX = 655; const nodeWidth = 178; const nodeHeight = 42;
-    context.fillStyle = "#edf3fa"; context.font = "700 12px Inter, system-ui, sans-serif";
-    context.fillText("PREVIOUS", leftX + 8, 28); context.fillText("CURRENT", rightX + 8, 28);
-    locationFlowPaths = [];
-    const visibleCells = report.cells.filter((cell) => cell.count).sort((left, right) => left.direction.localeCompare(right.direction) || right.count - left.count);
-    const maximum = Math.max(1, ...visibleCells.map((cell) => cell.count));
-    visibleCells.forEach((cell) => {
-      const startY = rowY.get(cell.fromKey); const endY = rowY.get(cell.toKey);
-      const path = new Path2D(); path.moveTo(leftX + nodeWidth, startY); path.bezierCurveTo(355, startY, 505, endY, rightX, endY);
-      const selected = state.locationFlowSelection === cell.key;
-      const colors = { lower: "#d46c7b", unchanged: "#8f99a8", higher: "#4fc6a6" };
-      const lineWidth = 4 + (cell.count / maximum) * 17;
-      context.save(); context.strokeStyle = colors[cell.direction]; context.globalAlpha = selected ? 1 : .72; context.lineCap = "round"; context.lineWidth = lineWidth; context.stroke(path); context.restore();
-      locationFlowPaths.push({ path, cell, lineWidth: lineWidth + 10 });
-    });
-    const previousCounts = new Map(); const currentCounts = new Map();
-    displayBuckets.forEach((bucket) => { previousCounts.set(bucket.key, 0); currentCounts.set(bucket.key, 0); });
-    visibleCells.forEach((cell) => { previousCounts.set(cell.fromKey, previousCounts.get(cell.fromKey) + cell.count); currentCounts.set(cell.toKey, currentCounts.get(cell.toKey) + cell.count); });
-    displayBuckets.forEach((bucket) => {
-      const y = rowY.get(bucket.key) - nodeHeight / 2;
-      [[leftX, previousCounts.get(bucket.key)], [rightX, currentCounts.get(bucket.key)]].forEach(([x, count]) => {
-        context.fillStyle = "#172231"; context.strokeStyle = "#39506d"; context.lineWidth = 1;
-        context.beginPath(); context.roundRect(x, y, nodeWidth, nodeHeight, 7); context.fill(); context.stroke();
-        context.fillStyle = "#edf3fa"; context.font = "600 12px Inter, system-ui, sans-serif"; context.fillText(bucket.label, x + 11, y + 17);
-        context.fillStyle = "#bac5d3"; context.font = "12px Inter, system-ui, sans-serif"; context.fillText(`${count} symbol${count === 1 ? "" : "s"}`, x + 11, y + 34);
-      });
-    });
+    locationFlowPaths = ui.drawBucketFlow(canvas, report, state.locationFlowSelection);
+    const visibleCells = locationFlowPaths.map(({ cell }) => cell);
     const targets = $("#locationFlowTargets"); targets.replaceChildren();
     visibleCells.forEach((cell) => {
       const button = element("button", "visually-hidden", `${cell.fromLabel} to ${cell.toLabel}: ${cell.count} symbols`);
@@ -1082,6 +1208,14 @@
       structuralDevelopment.checked = prefs.structural_development_enabled;
       structuralDevelopment.disabled = !prefs.structural_development_available;
     }
+    const stdev = $("#prefStdev");
+    stdev.checked = prefs.stdev_enabled ?? false;
+    $("#prefStdevOptions").hidden = !stdev.checked;
+    $("#prefStdevRoute").value = prefs.stdev_route ?? "all";
+    $("#prefStdevTimeframe").value = prefs.stdev_timeframe ?? "W";
+    $("#prefStdevDepth").value = prefs.stdev_depth ?? 2;
+    const mss = $("#prefMss");
+    if (mss) mss.checked = prefs.mss_enabled;
     const structuralHelp = $("#prefStructuralDevelopmentHelp");
     if (structuralHelp) structuralHelp.textContent = prefs.structural_development_available
       ? "Meaningful changes in MRZ migration structure. Opt in to new live developments only."
@@ -1096,6 +1230,11 @@
       alert_scope: selectedScope?.value || "ALL_SYMBOLS",
       activation_enabled: $("#prefActivation")?.checked ?? false,
       migration_enabled: $("#prefMigration")?.checked ?? false,
+      mss_enabled: $("#prefMss")?.checked ?? false,
+      stdev_enabled: $("#prefStdev").checked,
+      stdev_route: $("#prefStdevRoute").value,
+      stdev_timeframe: $("#prefStdevTimeframe").value,
+      stdev_depth: Number($("#prefStdevDepth").value),
       pressure_enabled: false,
       near_miss_enabled: $("#prefNearMiss")?.checked ?? false,
       structural_transition_enabled: state.preferences?.structural_transition_enabled ?? false,
@@ -1145,6 +1284,7 @@
       if (state.groups.length === 1) state.selectedGroupId = String(state.groups[0].id);
       renderAll();
       $("#workspaceStatus").hidden = true;
+      if (routeName() !== "symbols" || !startupParams.has("symbol")) ui.restoreScroll();
     } catch (error) { $("#workspaceStatus").textContent = error.message || "Unable to load MRZ workspace."; $("#workspaceStatus").classList.add("error"); }
   }
 
@@ -1152,9 +1292,17 @@
   $("#editWatchlistButton")?.addEventListener("click", () => openWatchlistDialog(selectedGroup()));
   $("#watchlistForm")?.addEventListener("submit", (event) => saveWatchlist(event).catch(showError));
   $("#deleteWatchlistButton")?.addEventListener("click", () => deleteWatchlist().catch(showError));
+  configureSymbolMapSplit();
   $("#symbolSelect")?.addEventListener("change", (event) => {
     const symbol = event.target.value;
-    const url = new URL(globalObject.location.href); if (symbol) url.searchParams.set("symbol", symbol); else url.searchParams.delete("symbol"); globalObject.history.replaceState({}, "", url); loadSymbolDetail(symbol).catch(showError);
+    const changes = Object.fromEntries([...ui.identityKeys, "development", "breadth_category", "focus", "migration_event", "migration_start", "migration_size"].map((key) => [key, null]));
+    ui.visit(ui.updatePath(ui.currentPath(), { ...changes, symbol }));
+    loadSymbolDetail(symbol).catch(showError);
+  });
+  globalObject.addEventListener("popstate", () => {
+    if (routeName() !== "symbols") return;
+    configureSymbolReturnNavigation();
+    renderSymbolOptions();
   });
   document.querySelectorAll("[data-peer-window]").forEach((button) => button.addEventListener("click", () => {
     state.peerWindow = button.dataset.peerWindow;
@@ -1216,6 +1364,9 @@
   });
   $("#eventTypeFilter")?.addEventListener("change", renderEvents);
   $("#eventSymbolSearch")?.addEventListener("input", renderEvents);
+  $("#prefStdev")?.addEventListener("change", (event) => {
+    $("#prefStdevOptions").hidden = !event.currentTarget.checked;
+  });
   $("#alertPreferencesForm")?.addEventListener("submit", (event) => savePreferences(event).catch(showError));
   function showError(error) { $("#workspaceStatus").hidden = false; $("#workspaceStatus").textContent = error.message || "The request could not be completed."; $("#workspaceStatus").classList.add("error"); }
   document.addEventListener("DOMContentLoaded", initialize, { once: true });

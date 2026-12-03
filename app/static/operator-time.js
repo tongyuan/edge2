@@ -23,6 +23,17 @@ function formatOperatorTimestampUtcMinus4(value) {
   return `${parts.day} ${parts.month} ${parts.year} · ${parts.hour}:${parts.minute} UTC−4`;
 }
 
+const operatorDateFormatter = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" });
+
+function formatOperatorDateUtcMinus4(value, includeYear = true) {
+  if (value === null || value === undefined || value === "") return null;
+  const instant = new Date(value).getTime();
+  if (!Number.isFinite(instant)) return null;
+  const date = new Date(instant - UTC_MINUS_4_OFFSET_MILLISECONDS);
+  const label = operatorDateFormatter.format(date);
+  return includeYear ? `${label} ${date.getUTCFullYear()}` : label;
+}
+
 if (typeof module === "object" && module.exports) {
-  module.exports = { formatOperatorTimestampUtcMinus4 };
+  module.exports = { formatOperatorTimestampUtcMinus4, formatOperatorDateUtcMinus4 };
 }

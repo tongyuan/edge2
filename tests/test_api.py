@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
+from psycopg2.extensions import make_dsn
 
 from app.api import create_app
 from app.config import Settings
@@ -117,7 +119,8 @@ class APIIntegrationTests(unittest.TestCase):
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(detail.headers["cache-control"], "no-store, max-age=0")
         self.assertEqual(detail.json()["symbol"], "SPXUSDT")
-        self.assertEqual(detail.json()["ote"]["status"], "not_connected")
+        self.assertNotIn("ote", detail.json())
+        self.assertNotIn("ote", overview.json())
         self.assertFalse(detail.json()["assessment"]["entry_verified"])
 
         before_evidence = self.client.get(
@@ -134,6 +137,21 @@ class APIIntegrationTests(unittest.TestCase):
             params={"as_known_at": "2026-08-20T11:59:59Z"},
         )
         self.assertEqual(unknown_before_evidence.status_code, 404)
+
+    def test_obsolete_ote_payload_does_not_enter_canonical_ingestion(self):
+        obsolete = {"schema_version": "4.3", "event_id": "legacy-ote-only",
+                    "webhook_secret": "test-webhook-secret", "ote": {"timeframe": "D"}}
+        response = self.client.post("/webhook/tradingview", json=obsolete)
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(any(error["location"] == ["ote"] and error["type"] == "extra_forbidden"
+                            for error in response.json()["errors"]))
+        self.assertEqual(self.client.post("/webhook/tradingview", json=webhook_payload()).status_code, 201)
+        with connect(self.database_url) as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT event_id, raw_payload FROM observations")
+            event_id, canonical = cursor.fetchone()
+            self.assertEqual(event_id, "api-event-1")
+            self.assertNotIn("webhook_secret", canonical)
+            self.assertIsNone(cursor.fetchone())
 
     def test_opportunity_comparison_is_group_bounded_and_replayable(self) -> None:
         for index, symbol in enumerate(("AMD", "NVDA"), start=1):
@@ -376,6 +394,48 @@ class APIIntegrationTests(unittest.TestCase):
         self.assertEqual(deleted.status_code, 200)
         self.assertEqual(deleted.json()["deleted_group"]["name"], "Magnificent 7")
         self.assertEqual(self.client.get("/api/groups").json(), {"groups": []})
+
+    def test_saved_members_remain_in_evidence_projection_for_every_period(self) -> None:
+        created = self.client.post("/api/groups", json={"name": "No history", "members": ["AAPL", "AMD"]}).json()
+        saved = self.client.get("/api/groups").json()["groups"][0]
+        self.assertEqual(saved["members"], ["AAPL", "AMD"])
+        for window in ("24H", "5D", "20D"):
+            with self.subTest(window=window):
+                response = self.client.get("/api/group-evidence", params={"window": window})
+                self.assertEqual(response.status_code, 200)
+                group = next(group for group in response.json()["groups"] if group["id"] == created["id"])
+                self.assertEqual(group["membership_total"], len(saved["members"]))
+                self.assertEqual(group["updated_at"], saved["updated_at"])
+                self.assertEqual([member["symbol"] for member in group["members"]], saved["members"])
+                self.assertTrue(all(member["location"] is None for member in group["members"]))
+
+    def test_saved_group_edit_rejects_stale_revision(self) -> None:
+        created = self.client.post("/api/groups", json={"name": "Revision fixture", "members": ["AAPL"]}).json()
+        path = f"/api/groups/{created['id']}"
+        headers = {"Group-Revision": created["updated_at"]}
+        updated = self.client.put(path, headers=headers, json={"name": "Current update", "members": ["AAPL", "AMD", "AMD"]})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["members"], ["AAPL", "AMD"])
+        stale = self.client.put(path, headers=headers, json={"name": "Stale update", "members": ["SPY"]})
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(self.client.get(path).json()["members"], ["AAPL", "AMD"])
+
+    def test_saved_group_update_on_read_only_connection_is_actionable_and_unchanged(self) -> None:
+        created = self.client.post("/api/groups", json={"name": "Read-only fixture", "members": ["AAPL"]}).json()
+        path = f"/api/groups/{created['id']}"
+        settings = replace(self.client.app.state.settings, database_url=make_dsn(
+            self.database_url, options="-c default_transaction_read_only=on",
+        ))
+        read_only = TestClient(create_app(settings))
+        self.assertEqual(read_only.get(path).json()["members"], ["AAPL"])
+        response = read_only.put(path, headers={"Group-Revision": created["updated_at"]},
+                                 json={"name": "Rejected rename", "members": ["AAPL", "NBIS"]})
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("Open a writable workspace", response.json()["detail"])
+        unchanged = self.client.get(path).json()
+        self.assertEqual(unchanged["name"], created["name"])
+        self.assertEqual(unchanged["members"], created["members"])
+        self.assertEqual(unchanged["updated_at"], created["updated_at"])
 
     def test_saved_group_validation_and_missing_ids_fail_safely(self) -> None:
         self.assertEqual(

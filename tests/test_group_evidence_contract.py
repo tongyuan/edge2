@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import unittest
 from pathlib import Path
 
@@ -13,6 +14,9 @@ JS = (ROOT / "app/static/group-evidence.js").read_text(encoding="utf-8")
 OPPORTUNITY_JS = (ROOT / "app/static/opportunity-map.js").read_text(encoding="utf-8")
 OPPORTUNITY_CSS = (ROOT / "app/static/opportunity-map.css").read_text(encoding="utf-8")
 CSS = (ROOT / "app/static/workspace.css").read_text(encoding="utf-8")
+RADAR = (ROOT / "app/static/group-radar.js").read_text(encoding="utf-8")
+RADAR_CSS = (ROOT / "app/static/group-radar.css").read_text(encoding="utf-8")
+FOUNDATION = (ROOT / "app/static/interface-foundation.js").read_text(encoding="utf-8")
 SHELL = (ROOT / "app/static/mrz-shell.js").read_text(encoding="utf-8")
 
 
@@ -33,7 +37,7 @@ class GroupEvidenceContractTests(unittest.TestCase):
 
     def test_structural_development_panel_removes_redundant_view_all(self) -> None:
         self.assertNotIn('"View All Events →"', OPPORTUNITY_JS)
-        self.assertIn('open.href = symbolWorkspaceHref(item.symbol)', OPPORTUNITY_JS)
+        self.assertIn('open.href = symbolWorkspaceHref(item.symbol, item.development_id)', OPPORTUNITY_JS)
 
     def test_group_workspace_is_simplified_and_event_activity_is_canonical(self) -> None:
         group_renderer = OPPORTUNITY_JS.split("function renderGroup(target", 1)[1].split("async function renderSymbol", 1)[0]
@@ -69,28 +73,23 @@ class GroupEvidenceContractTests(unittest.TestCase):
         self.assertIn('No New Structural Developments', OPPORTUNITY_JS)
         self.assertIn('Structure (Now)', OPPORTUNITY_JS)
         self.assertIn('isAccumulationCandidate', OPPORTUNITY_JS)
-        self.assertIn('Location Flow · Migration Structure · Structural Developments', JS)
+        self.assertIn('Location Flow · Structure Health · Structural Developments', JS)
         self.assertIn('id="groupEvidenceBack"', HTML)
         self.assertIn('id="groupEvidenceEdit"', HTML)
         self.assertNotIn('body.group-opportunity-active .workspace-header,', CSS)
 
-    def test_group_radar_uses_six_columns_and_filtered_structural_evidence_drawer(self) -> None:
-        overview_renderer = JS.split("function renderOverviewTable()", 1)[1].split("function evidenceCard", 1)[0]
-        self.assertIn('IPDA Breadth (P / E / D)', JS)
-        self.assertIn('Location Flow (${state.scope.window})', JS)
-        self.assertIn('Structural Events (${state.scope.window})', JS)
-        self.assertIn('structuralEventBadge(group, "near_miss", "NM"', JS)
-        self.assertIn('structuralEventBadge(group, "activation", "ACT"', JS)
-        self.assertIn('structuralEventBadge(group, "migration", "MRZ"', JS)
-        self.assertIn('renderStructuralEvidenceDrawer', JS)
-        self.assertIn('MRZ_ACTIVATED', JS)
-        self.assertIn('MRZ_MIGRATED', JS)
-        self.assertIn('% Deviation', JS)
-        self.assertNotIn('<th>Opportunity research</th>', overview_renderer)
-        self.assertNotIn('<th>Migration</th>', overview_renderer)
-        self.assertNotIn('<th>Near Miss</th>', overview_renderer)
-        self.assertIn('.structural-evidence-overlay', CSS)
-        self.assertIn('.structural-event-badge', CSS)
+    def test_group_radar_exposes_approved_columns_and_scoped_evidence_drawer(self) -> None:
+        for label in ("Group", "Members", "IPDA Breadth (P / E / D)", "Location Flow",
+                      "Migration Structure", "Structure Breadth", "Opportunity Breadth", "Tracker Events", "View"):
+            self.assertIn(label, RADAR)
+        self.assertIn('["NM", "ACT", "MRZ", "SD", "MSS"]', RADAR)
+        self.assertIn('record.group_ids.includes(String(groupId))', RADAR)
+        self.assertIn('ui.configureDrawer(panel', RADAR)
+        self.assertIn('id="groupRadarFilter"', HTML)
+        self.assertIn('.radar3-drawer-overlay', RADAR_CSS)
+        self.assertNotIn('options.opportunities:', JS)
+        self.assertNotIn('Structural Transitions', RADAR)
+        self.assertNotIn('Pressure', RADAR)
 
     def test_near_miss_map_uses_short_display_only_extension(self) -> None:
         self.assertIn('nearMissDisplayGeometry', OPPORTUNITY_JS)
@@ -145,19 +144,34 @@ class GroupEvidenceContractTests(unittest.TestCase):
         initialize = workspace_js.split("async function initialize()", 1)[1]
         self.assertLess(initialize.index('routeName() === "watchlists"'), initialize.index('fetch("/api/symbols"'))
         self.assertIn("/api/group-evidence", JS)
-        self.assertIn("/api/mrz/events?limit=500", JS)
-        self.assertIn("recentTrackedEventsToggle", JS)
+        self.assertNotIn("/api/mrz/events?limit=500", JS)
+        self.assertNotIn("recentTrackedEventsToggle", JS)
 
         render_all = workspace_js.split("function renderAll()", 1)[1].split("async function initialize()", 1)[0]
         self.assertNotIn("renderWatchlists", render_all)
 
-    def test_stage_a_assets_share_a_fresh_cache_version(self) -> None:
-        version = "structural-intelligence-20261123j"
-        self.assertIn(f'/static/workspace.css?v={version}', HTML)
-        self.assertIn(f'/static/group-evidence.js?v={version}', HTML)
-        self.assertIn(f'/static/chart-viewport.js?v={version}', HTML)
+    def test_radar_integration_assets_share_a_fresh_cache_version(self) -> None:
+        self.assertRegex(HTML, r'/static/interface-foundation\.js\?v=[^"]+')
+        radar_version = re.search(r'/static/group-radar\.js\?v=([^"]+)', HTML)
+        self.assertIsNotNone(radar_version)
+        self.assertRegex(HTML, r'/static/group-radar\.css\?v=[^"]+')
+        self.assertLess(HTML.index('/static/interface-foundation.js'), HTML.index('/static/group-evidence.js'))
+        self.assertIn('/static/workspace.css?v=', HTML)
+        self.assertIn(f'/static/group-evidence.js?v={radar_version[1]}"', HTML)
+        self.assertIn('/static/chart-viewport.js?v=', HTML)
         self.assertNotIn('#radarAlertsButton', JS)
-        self.assertIn(f'/static/workspace.js?v={version}', HTML)
+        self.assertIn('/static/workspace.js?v=', HTML)
+
+    def test_radar_coverage_diagnostics_stay_in_evidence_context(self) -> None:
+        summary = RADAR.split("function summaryPanels(", 1)[1].split("function ", 1)[0]
+        self.assertNotIn("group-coverage", RADAR)
+        self.assertNotIn("group-coverage", JS)
+        self.assertNotIn("breadthCoverage(", summary)
+        self.assertNotIn("coverageText(", summary)
+        self.assertIn("As of", summary)
+        self.assertIn("Reconciliation evidence", summary)
+        self.assertIn("breadthCoverage(stats)", RADAR.split("function structureDrawer(", 1)[1])
+        self.assertIn('queryParams.get("drawer") === "breadth"', JS)
 
     def test_tracker_event_rows_are_clickable_and_open_symbol_workspaces(self) -> None:
         renderer = OPPORTUNITY_JS.split("function renderGroupEvolution", 1)[1]
@@ -166,10 +180,11 @@ class GroupEvidenceContractTests(unittest.TestCase):
         self.assertIn('migrationMetric.dataset.kind = "migration"', renderer)
         self.assertIn('metric.addEventListener("click", () => renderTrackerDetail(tone))', renderer)
         self.assertIn('migrationMetric.addEventListener("click", () => renderTrackerDetail("migration"))', renderer)
-        self.assertIn('return `/mrz/symbols?${params}`', renderer)
-        self.assertIn('open.href = symbolWorkspaceHref(symbol)', renderer)
-        self.assertIn('link.href = groupSymbolUrl(groupId, symbol)', JS)
-        self.assertIn('return `/mrz/symbols?${params}`', JS)
+        self.assertIn('ui?.symbolPath(symbol, { group, window, tab:', renderer)
+        self.assertIn('open.href = symbolWorkspaceHref(symbol, event, eventKind)', renderer)
+        self.assertIn('link.href = ui.symbolPath(row.symbol,', RADAR)
+        self.assertIn('event_kind: eventKinds[category]', RADAR)
+        self.assertIn('return updatePath("/mrz/symbols", target)', FOUNDATION)
 
     def test_opportunity_map_viewport_and_current_readout_are_component_scoped(self) -> None:
         renderer = OPPORTUNITY_JS.split("function renderMapComponent", 1)[1].split("function evidenceLabel", 1)[0]
@@ -240,8 +255,7 @@ class GroupEvidenceContractTests(unittest.TestCase):
         self.assertIn('"near_miss_episodes"', method)
         self.assertIn('"location_observations"', method)
         self.assertIn('"latest_pressure_events"', method)
-        self.assertIn('"status": "not_connected"', AGGREGATOR)
-        self.assertIn('"source": "EDGE_BOT"', AGGREGATOR)
+        self.assertNotIn('"ote":', AGGREGATOR)
 
     def test_no_schema_or_runtime_dependency_was_added(self) -> None:
         migration_names = {path.name for path in (ROOT / "migrations").glob("*.sql")}

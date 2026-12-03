@@ -34,18 +34,10 @@ def intersect_entry_zone(
     range_high: Decimal,
     source_bottom: Decimal,
     source_top: Decimal,
-    ote_required: bool,
-    ote_bottom: Decimal | None = None,
-    ote_top: Decimal | None = None,
 ) -> tuple[Decimal, Decimal] | None:
     third_bottom, third_top = range_third_bounds(direction, range_low, range_high)
     bottom = max(source_bottom, third_bottom)
     top = min(source_top, third_top)
-    if ote_required:
-        if ote_bottom is None or ote_top is None:
-            return None
-        bottom = max(bottom, ote_bottom)
-        top = min(top, ote_top)
     return (bottom, top) if top > bottom else None
 
 

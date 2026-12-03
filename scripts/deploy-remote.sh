@@ -70,7 +70,10 @@ docker compose --project-name edge2 up -d --force-recreate --no-deps edge2-ingre
 
 healthy=false
 for _attempt in {1..30}; do
-  if curl --fail --silent --show-error --max-time 5 "${app_health_url}" >/dev/null && \
+  if curl --fail --silent --show-error --max-time 5 "${app_health_url}" | \
+       docker exec -i edge2-app python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("status") != "ok")' && \
+     docker compose --project-name edge2 exec -T edge2-cel-publisher \
+       python3 -m scripts.publish_cel_opportunities --health && \
      curl --fail --silent --show-error --max-time 5 "${ingress_health_url}" >/dev/null; then
     healthy=true
     break
@@ -79,7 +82,6 @@ for _attempt in {1..30}; do
 done
 [[ "${healthy}" == "true" ]] || \
   { docker logs --tail 120 edge2-app >&2 || true; exit 2; }
-
 printf 'EDGE 2.0 app and ingress healthy\n'
 printf 'EDGE2_REMOTE_SHA=%s\n' "$(git rev-parse HEAD)"
 REMOTE

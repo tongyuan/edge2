@@ -9,9 +9,11 @@
     <link rel="manifest" href="/manifest.webmanifest?v=edge-intel-radar-20261110" />
     <link rel="icon" href="/static/edge-intel-radar-icon-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="/static/edge-intel-radar-icon-180.png" />
-    <link rel="stylesheet" href="/static/workspace.css?v=structural-intelligence-20261123j" />
-    <link rel="stylesheet" href="/static/opportunity-map.css?v=structural-intelligence-20261123j" />
-    <link rel="stylesheet" href="/static/dock-workspace.css?v=structural-intelligence-20261123j" />
+    <link rel="stylesheet" href="/static/workspace.css?v=stdev-4" />
+    <link rel="stylesheet" href="/static/group-radar.css?v=group-search-2" />
+    <link rel="stylesheet" href="/static/opportunity-map.css?v=stdev-3c" />
+    <link rel="stylesheet" href="/static/dock-workspace.css?v=stage2-1" />
+    <link rel="stylesheet" href="/static/symbol-workspace.css?v=stage5c-2" />
   </head>
   <body>
     <div class="workspace-shell">
@@ -29,20 +31,24 @@
           <header class="route-heading"><p>OVERVIEW</p><h1>What requires attention now?</h1><span>Tracked trading authority and canonical structural events.</span></header>
           <div class="metric-strip"><article><span>WATCHLISTS</span><strong id="overviewGroupCount">0</strong></article><article><span>TRACKED SYMBOLS</span><strong id="overviewSymbolCount">0</strong></article><article><span>ACTIVE MRZ</span><strong id="overviewActiveCount">0</strong></article><article class="accent-metric"><span>CURRENT ATTENTION</span><strong id="overviewAttentionCount">0</strong></article></div>
           <div class="overview-grid"><section class="panel"><div class="panel-heading"><div><p>ATTENTION NOW</p><h2>Trading universe</h2></div><a href="/mrz/attention">View queue</a></div><div id="overviewAttention"></div></section><section class="panel"><div class="panel-heading"><div><p>WATCHLIST STATUS</p><h2>Current authority</h2></div><a href="/mrz/watchlists">Open watchlists</a></div><div id="overviewGroups"></div></section></div>
-          <div class="route-links"><a href="/mrz/watchlists"><strong>Watchlists</strong><span>Scan tradable symbols</span></a><a href="/mrz/symbols"><strong>Symbols</strong><span>Inspect authority</span></a><a href="/mrz/events"><strong>Events</strong><span>Review global history</span></a></div>
+          <div class="route-links"><a href="/mrz/watchlists"><strong>Watchlists</strong><span>Scan tradable symbols</span></a><a href="/mrz/symbols"><strong>Symbol Workspace</strong><span>Inspect canonical evidence</span></a><a href="/mrz/events"><strong>Events</strong><span>Review global history</span></a></div>
         </section>
 
         <section class="route-panel group-evidence-route" data-route-panel="watchlists" hidden>
           <header class="radar-page-header">
-            <div class="radar-page-identity"><button class="back-button radar-group-back" id="groupEvidenceBack" type="button" hidden>← Back to Groups</button><div class="radar-title-block"><p>GROUP RADAR</p><h1 id="groupEvidenceTitle" tabindex="-1">Group Radar</h1><span id="groupEvidenceScope">Opportunity discovery · Event evolution</span></div></div>
+            <div class="radar-page-identity"><button class="back-button radar-group-back" id="groupEvidenceBack" type="button" hidden>← Back to Groups</button><img class="radar3-mark" src="/static/edge-intel-radar-icon-192.png" alt="" width="42" height="42" /><div class="radar-title-block"><p id="groupRadarBreadcrumb">EDGE Intel / Group Radar</p><h1 id="groupEvidenceTitle" tabindex="-1">Opportunity Discovery</h1><span id="groupEvidenceScope"></span></div></div>
             <div class="radar-header-actions"><div class="location-window-selector" role="group" aria-label="Group activity window"><button type="button" data-group-window="24H" aria-pressed="true">24H</button><button type="button" data-group-window="5D" aria-pressed="false">5D</button><button type="button" data-group-window="20D" aria-pressed="false">20D</button></div><button class="quiet-button radar-group-edit" id="groupEvidenceEdit" type="button" hidden>Edit Group</button><div class="radar-as-of"><span>AS OF</span><strong id="groupEvidenceAsOf">—</strong></div></div>
           </header>
-          <section class="activity-summary" id="groupActivitySummary" aria-label="Group activity summary" hidden></section>
-          <div class="radar-toolbar"><div class="radar-toolbar-title"><strong id="groupEvidenceGroupCount">Groups</strong></div><label class="radar-sort">Sort:<select id="groupEvidenceSort"><option value="recent">Most Recent Activity</option><option value="name">Group Name A–Z</option></select></label><div class="radar-toolbar-actions"><button class="primary-button" id="groupEvidenceNew" type="button">+ New Group</button><div class="manage-menu-wrap"><button class="quiet-button" id="groupEvidenceManage" type="button" aria-haspopup="menu" aria-expanded="false">Manage Groups</button><div class="manage-menu" id="groupEvidenceManageMenu" role="menu" hidden><button type="button" role="menuitem" data-manage-action="edit">Edit Selected Group</button><button type="button" role="menuitem" data-manage-action="duplicate">Duplicate Group</button><button type="button" role="menuitem" data-manage-action="delete">Delete Group</button><button type="button" role="menuitem" data-manage-action="all">Manage All Groups</button></div></div></div></div>
+          <section id="groupRadarSummary" aria-label="Group Radar summaries" hidden></section>
+          <div class="radar-toolbar"><div class="radar-toolbar-title"><strong id="groupEvidenceGroupCount" aria-live="polite">Groups</strong><label class="radar3-filter">Active filter <select id="groupRadarFilter"><option value="all">All Groups</option></select></label>
+              <div class="radar3-search">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+                <input id="groupRadarSearch" type="text" inputmode="search" autocomplete="off" aria-label="Search groups or symbols" placeholder="Search groups or symbols..." />
+                <button class="quiet-button" id="groupRadarSearchClear" type="button" aria-label="Clear group search" hidden>×</button>
+              </div><button class="quiet-button" id="groupRadarFilterReset" type="button" hidden>Reset</button></div><label class="radar-sort">Sort:<select id="groupEvidenceSort"><option value="recent">Most Recent Activity</option><option value="name">Group Name A–Z</option></select></label><div class="radar-toolbar-actions"><button class="primary-button" id="groupEvidenceNew" type="button">+ New Group</button><div class="manage-menu-wrap"><button class="quiet-button" id="groupEvidenceManage" type="button" aria-haspopup="menu" aria-expanded="false">Manage Groups</button><div class="manage-menu" id="groupEvidenceManageMenu" role="menu" hidden><button type="button" role="menuitem" data-manage-action="edit">Edit Selected Group</button><button type="button" role="menuitem" data-manage-action="duplicate">Duplicate Group</button><button type="button" role="menuitem" data-manage-action="delete">Delete Group</button><button type="button" role="menuitem" data-manage-action="all">Manage All Groups</button></div></div></div></div>
           <p class="group-evidence-live" id="groupEvidenceLive" role="status" aria-live="polite">Loading Group Radar…</p>
           <section class="group-evidence-meta" id="groupEvidenceMeta" aria-label="Evidence snapshot" hidden></section>
           <div id="groupEvidenceContent"></div>
-          <details class="radar-details panel" id="groupEvidenceDetails"><summary>Evidence Details <span>Coverage, freshness and raw factual history</span></summary><div id="groupEvidenceDetailsBody"></div><section class="recent-tracked-events" id="recentTrackedEvents"><div class="panel-heading"><div><p>RAW FACTUAL HISTORY</p><h2>Recent tracked symbol events</h2><span>Last 24H · current group membership</span></div><button class="quiet-button" id="recentTrackedEventsToggle" type="button" aria-expanded="false" aria-controls="recentTrackedEventsBody">Show</button></div><div id="recentTrackedEventsBody" hidden><p class="group-evidence-live" id="recentTrackedEventsStatus" role="status"></p><div id="recentTrackedEventsList"></div></div></section></details>
         </section>
 
         <section class="route-panel" data-route-panel="attention" hidden>
@@ -50,24 +56,22 @@
           <section class="panel"><div class="panel-heading"><div><p>TRADING ATTENTION</p><h2>Latest relevant events</h2></div><span>Last 24 hours</span></div><div id="attentionQueue"></div></section>
         </section>
 
-        <section class="route-panel" data-route-panel="symbols" hidden>
-          <header class="route-heading symbol-route-heading"><div><p id="symbolBreadcrumb">SYMBOLS</p><h1><span id="symbolHeaderName">Canonical symbol inspection</span> <span class="status-pill" id="symbolHeaderStatus" hidden>—</span></h1><span id="symbolHeaderSubtitle">MRZ authority identifies context; Trade Desk remains responsible for entries and exits.</span></div><div class="symbol-header-actions"><div class="location-window-selector symbol-window-selector" role="group" aria-label="Symbol evidence window"><button type="button" aria-pressed="false">24H</button><button type="button" aria-pressed="false">5D</button><button type="button" aria-pressed="true">20D</button></div><a class="symbol-context-back-link" id="symbolContextBackLink" href="/mrz/watchlists" hidden>Back to Group Evolution ←</a><label class="symbol-picker">SELECT SYMBOL<select id="symbolSelect"><option value="">Select a symbol</option></select></label></div></header>
-          <section class="symbol-empty panel" id="symbolEmpty" role="status">Select a symbol from this page, a watchlist, or Attention.</section>
-          <div class="symbol-detail-grid" id="symbolDetail" hidden>
-            <section class="symbol-intelligence-strip" id="symbolIntelligenceStrip" aria-label="Authoritative structural summary">
-              <span class="unavailable" id="symbolSummaryLocationItem"><b>IPDA</b><strong id="symbolSummaryLocation">—</strong></span>
-              <span><b>Active MRZ</b><strong id="symbolSummaryMrz">—</strong></span>
-              <span><b>Migration Structure</b><strong id="symbolSummaryStructure">—</strong></span>
-              <span><b>Route Hypothesis</b><strong id="symbolSummaryHypothesis">—</strong></span>
-              <span><b>Latest Development</b><strong id="symbolSummaryDevelopment">—</strong></span>
-            </section>
-            <section class="panel current-authority-panel" id="symbolAuthority">
-              <div class="panel-heading"><div><p>SELECTED SYMBOL</p><h2 id="detailSymbol">—</h2></div><span class="status-pill" id="detailStatus">—</span></div>
-              <div class="authority-range-label" id="detailRangeLabel">MRZ (ACTIVE)</div>
-              <div class="authority-range" id="detailRange">—</div>
-              <div class="authority-meta" id="detailMeta"></div>
-              <h3 class="symbol-overview-title">Symbol Overview</h3><dl class="symbol-overview-rows" id="symbolOverviewRows"></dl>
-            </section>
+        <section class="route-panel symbol-workspace-route" data-route-panel="symbols" hidden>
+          <header class="route-heading symbol-route-heading">
+            <div><nav id="symbolBreadcrumb" class="interface-breadcrumb" aria-label="Breadcrumb"></nav><h1 id="symbolHeaderName">Symbol Workspace</h1><p id="symbolHeaderSubtitle" hidden></p></div>
+            <div class="symbol-header-actions"><a class="symbol-context-back-link" id="symbolContextBackLink" href="/mrz/watchlists" hidden>Back to Group Radar</a><label class="symbol-picker"><span id="symbolPickerLabel">Tracked instrument</span><select id="symbolSelect"><option value="">Select a symbol</option></select></label></div>
+          </header>
+          <section class="symbol-empty panel" id="symbolEmpty" role="status">Select a tracked instrument.</section>
+          <div id="symbolDetail" class="unified-symbol" hidden>
+            <div class="symbol-section-pair symbol-summary-pair">
+              <section class="panel symbol-workspace-panel"><h2>Symbol Overview</h2><dl id="symbolOverviewRows"></dl></section>
+              <section class="panel symbol-workspace-panel"><h2>Structural Context</h2><dl id="symbolStructuralContextRows"></dl></section>
+            </div>
+            <div id="symbolReplay"></div>
+            <div class="symbol-maps" id="symbolMaps">
+              <div id="symbolMapPanel"></div>
+              <div class="symbol-maps-boundary" id="symbolMapsBoundary" aria-hidden="true"></div>
+              <div id="symbolMigrationSlot">
             <section class="panel symbol-migration-launcher" id="symbolMigrationHistory" aria-labelledby="symbolMigrationTitle">
               <header><div><h2 id="symbolMigrationTitle">MRZ Migration Path</h2><p>Visualize the chronological path of MRZ levels from migration history.</p></div><span class="migration-count-badge" id="migrationCountBadge">0 migrations</span></header>
               <p class="migration-empty-state" id="migrationEmptyState">No canonical migration events are available. A path cannot be generated until the symbol has migrated.</p>
@@ -75,39 +79,35 @@
             </section>
             <section class="panel migration-path-panel" id="migrationPathPanel" aria-labelledby="migrationPathHeading" hidden>
               <header class="migration-path-heading"><div><h2 id="migrationPathHeading">MRZ Migration Path</h2><span id="migrationPathSummary"></span></div><div class="chart-workspace-controls" role="toolbar" aria-label="Migration chart controls"><button class="quiet-button" id="migrationZoomOut" type="button" title="Zoom out" aria-label="Zoom out">−</button><button class="quiet-button" id="migrationZoomIn" type="button" title="Zoom in" aria-label="Zoom in">+</button><button class="quiet-button" id="migrationResetView" type="button" title="Reset chart view" aria-label="Reset chart view">↺</button><button class="opportunity-dock-button dock-icon-button" id="migrationDock" type="button" aria-label="Dock MRZ Migration Path" title="Dock MRZ Migration Path"></button><button class="quiet-button" id="migrationMaximize" type="button" title="Maximize chart" aria-label="Maximize chart">⛶</button><button class="quiet-button" id="migrationHideButton" type="button" title="Hide path" aria-label="Hide path">⌃</button></div></header>
-              <div class="migration-path-layout"><div class="migration-chart-column"><nav class="migration-window-controls" aria-label="MRZ migration history"><button class="quiet-button" id="migrationOlderButton" type="button">← Earlier</button><span id="migrationWindowSummary" aria-live="polite"></span><button class="quiet-button" id="migrationNewerButton" type="button">Newer →</button></nav><div class="migration-chart-scroll" id="migrationChartScroll" tabindex="0" role="region" aria-label="Chronological MRZ migration chart; drag or scroll to navigate, pinch or use the toolbar to zoom, and select a state for evidence"><canvas id="migrationPathCanvas" tabindex="0" aria-label="MRZ migration path by actual event time and linear instrument price"></canvas></div></div><aside class="migration-record-detail" id="migrationRecordDetail" aria-live="polite" hidden></aside></div>
+              <div class="migration-path-layout"><div class="migration-chart-column"><nav class="migration-window-controls" aria-label="MRZ migration history"><button class="quiet-button" id="migrationOlderButton" type="button">← Earlier</button><span id="migrationWindowSummary" aria-live="polite"></span><button class="quiet-button" id="migrationNewerButton" type="button">Newer →</button></nav><div class="migration-chart-scroll" id="migrationChartScroll" tabindex="0" role="region" aria-label="Chronological MRZ migration chart; drag or scroll to navigate, pinch or use the toolbar to zoom, and select a state for evidence"><canvas id="migrationPathCanvas" tabindex="0" aria-label="MRZ migration path by actual event time and linear instrument price"></canvas></div><div id="migrationTiedStates" role="group" aria-label="States with identical event timestamps" hidden></div></div><aside class="migration-record-detail" id="migrationRecordDetail" aria-live="polite" hidden></aside></div>
               <div class="migration-chart-legend"><span><i class="range"></i>MRZ range (structural bound)</span><span><i class="midpoint"></i>MRZ midpoint (migration path)</span><span><i class="path"></i>Midpoint path (structural progression)</span></div>
               <p class="migration-limited-note" id="migrationLimitedNote" hidden>Limited verified history; no broader trend is implied.</p>
             </section>
-            <section class="panel symbol-structural-context" id="symbolStructuralContext" aria-labelledby="symbolStructuralContextTitle">
-              <header><div><h2 id="symbolStructuralContextTitle">Structural Context</h2><p>Backend-derived from complete canonical MRZ history at the selected knowledge cutoff.</p></div><span id="symbolDetectorVersion">—</span></header>
-              <dl id="symbolStructuralContextRows"></dl>
-            </section>
-            <section class="panel symbol-history-panel symbol-near-miss-panel" aria-labelledby="symbolNearMissTitle">
-              <header class="symbol-history-heading">
-                <div class="symbol-near-miss-heading">
-                  <h2 id="symbolNearMissTitle">Near Miss History</h2>
-                  <p>Candidate concentrations greater than 1.00% (MRZ activation threshold).</p>
-                </div>
-                <div class="symbol-history-tabs" role="tablist"><button type="button" role="tab" aria-selected="true">Near Miss History</button><button type="button" role="tab" aria-selected="false">MRZ History</button></div>
-              </header>
-              <div class="symbol-history-scroll" tabindex="0" role="region" aria-labelledby="symbolNearMissTitle">
-                <table class="symbol-history-table">
-                  <thead><tr><th scope="col">#</th><th scope="col">Event</th><th scope="col">Candidate Range</th><th scope="col">Midpoint</th><th scope="col">Route</th><th scope="col">% Deviation</th><th scope="col">Deviation from 1.00%</th><th scope="col">Observed at (UTC−4)</th></tr></thead>
-                  <tbody id="symbolNearMissRows"></tbody>
-                </table>
               </div>
-            </section>
-            <section class="panel symbol-recent-events" id="symbolRecentEvents" aria-labelledby="symbolRecentEventsTitle"><header><h2 id="symbolRecentEventsTitle">Event History (Recent)</h2></header><ul id="symbolRecentEventRows"></ul></section>
+            </div>
+            <section class="panel symbol-workspace-panel symbol-selected-panel"><h2>Selected Evidence</h2><div id="symbolSelectedEvidence"></div></section>
+            <div id="symbolTimeline"></div>
           </div>
         </section>
 
         <section class="route-panel" data-route-panel="alert-settings" hidden>
-          <header class="route-heading"><p>ALERT SETTINGS</p><h1>Choose when MRZ should interrupt you</h1><span>These controls use the existing notification preferences. EDGE continues to monitor and record the full universe.</span></header>
+          <header class="route-heading"><p>ALERT SETTINGS</p><h1>Choose when EDGE should interrupt you</h1><span>These controls use the existing notification preferences. EDGE continues to monitor and record the full universe.</span></header>
           <form class="panel alert-preferences-form" id="alertPreferencesForm">
             <fieldset><legend>ALERTS ON/OFF</legend><section class="device-alert-control"><div><strong>THIS DEVICE</strong><span id="notificationStatus" role="status">Checking browser support…</span></div><button class="quiet-button" type="button" id="notificationButton" disabled>Checking notifications…</button></section></fieldset>
             <fieldset><legend>ALERT SCOPE</legend><label class="choice"><input type="radio" name="alertScope" value="TRACKED_GROUPS_ONLY" /><span><strong>Tracked Groups Only</strong><small>Only symbols in a trading watchlist may interrupt you.</small></span></label><label class="choice"><input type="radio" name="alertScope" value="ALL_SYMBOLS" /><span><strong>All Symbols</strong><small>Preserves the previous global alert behavior.</small></span></label></fieldset>
-            <fieldset><legend>EVENT TYPES</legend><label class="choice"><input id="prefActivation" type="checkbox" /><span><strong>MRZ Activation</strong></span></label><label class="choice"><input id="prefMigration" type="checkbox" /><span><strong>MRZ Migration</strong></span></label><label class="choice"><input id="prefNearMiss" type="checkbox" /><span><strong>Near-Miss</strong></span></label><label class="choice"><input id="prefStructuralDevelopment" type="checkbox" /><span><strong>Structural Development</strong><small id="prefStructuralDevelopmentHelp">Meaningful changes in MRZ migration structure. Available after detector validation.</small></span></label></fieldset>
+            <fieldset><legend>EVENT TYPES</legend><label class="choice"><input id="prefActivation" type="checkbox" /><span><strong>MRZ Activation</strong></span></label><label class="choice"><input id="prefMigration" type="checkbox" /><span><strong>MRZ Migration</strong></span></label><label class="choice"><input id="prefNearMiss" type="checkbox" /><span><strong>Near Miss</strong></span></label><label class="choice"><input id="prefStructuralDevelopment" type="checkbox" /><span><strong>Structural Development</strong><small id="prefStructuralDevelopmentHelp">Meaningful changes in MRZ migration structure. Available after detector validation.</small></span></label><label class="choice"><input id="prefMss" type="checkbox" /><span><strong>Migration Structure Shift (MSS)</strong><small>New verified bullish and bearish shifts.</small></span></label>
+              <section class="stdev-alert-settings">
+                <label class="choice"><input id="prefStdev" type="checkbox" /><span><strong>STDEV (Standard Deviation)</strong><small>Notify on BTD and STR observations at extended Daily or Weekly standard deviation locations.</small></span></label>
+                <div id="prefStdevOptions" hidden>
+                  <div class="stdev-alert-filters">
+                    <label>Route<select id="prefStdevRoute"><option value="all">Both</option><option value="BTD">BTD</option><option value="STR">STR</option></select></label>
+                    <label>Timeframe<select id="prefStdevTimeframe"><option value="any">Daily or Weekly</option><option value="D">Daily</option><option value="W" selected>Weekly</option><option value="both">Both qualify</option></select></label>
+                    <label>Minimum extension<select id="prefStdevDepth"><option value="1">1SD and beyond</option><option value="2" selected>2SD and beyond</option><option value="3">3SD and beyond</option><option value="4">4SD and beyond</option></select></label>
+                  </div>
+                  <p>Recommended: Weekly, 2SD and beyond. One notification per unique qualifying observation.</p>
+                </div>
+              </section>
+            </fieldset>
             <p class="form-error" id="alertPreferencesError" hidden></p><footer><span class="form-success" id="alertPreferencesSaved" role="status"></span><button class="primary-button" id="saveAlertPreferences" type="submit">Save preferences</button></footer>
           </form>
         </section>
@@ -158,11 +158,15 @@
 
     <dialog class="workspace-dialog" id="watchlistDialog"><form method="dialog" id="watchlistForm"><header><div><p>TRADING WATCHLIST</p><h2 id="watchlistDialogTitle">New watchlist</h2></div><button class="icon-button" value="cancel" aria-label="Close">×</button></header><label>NAME<input id="watchlistName" maxlength="80" required placeholder="Large Cap" /></label><fieldset><legend>SYMBOLS</legend><div class="symbol-check-grid" id="watchlistSymbolChoices"></div></fieldset><p class="form-error" id="watchlistFormError" hidden></p><footer><button class="danger-button" id="deleteWatchlistButton" type="button" hidden>Delete</button><span></span><button class="quiet-button" value="cancel">Cancel</button><button class="primary-button" id="saveWatchlistButton" type="submit">Save watchlist</button></footer></form></dialog>
 
-    <dialog class="opportunity-sheet" id="groupEvidenceDialog" aria-labelledby="groupEvidenceDialogTitle"><form method="dialog" id="groupEvidenceForm"><header><div><p>SAVED GROUP</p><h2 id="groupEvidenceDialogTitle">Create Group</h2></div><button class="icon-button" id="groupEvidenceDialogClose" type="button" aria-label="Close">×</button></header><div class="sheet-body"><label>GROUP NAME <span aria-hidden="true">*</span><input id="groupEvidenceName" maxlength="80" required placeholder="e.g., Chinese Equities" /></label><fieldset><legend>ADD MEMBERS <span aria-hidden="true">*</span></legend><input id="groupEvidenceSymbolSearch" type="search" placeholder="Search symbol (e.g., 9988.HK)" autocomplete="off" /><div class="selected-member-chips" id="groupEvidenceSelectedChips"></div><p id="groupEvidenceChoicesStatus" role="status">Loading symbols…</p><div class="group-symbol-results" id="groupEvidenceSymbolChoices"></div></fieldset><p class="form-error" id="groupEvidenceFormError" hidden></p></div><footer><button class="danger-button" id="groupEvidenceDelete" type="button" hidden>Delete Group</button><span></span><button class="quiet-button" id="groupEvidenceCancel" type="button">Cancel</button><button class="primary-button" id="groupEvidenceSave" type="submit">Create Group</button></footer></form></dialog>
+    <dialog class="opportunity-sheet" id="groupEvidenceDialog" aria-labelledby="groupEvidenceDialogTitle"><form method="dialog" id="groupEvidenceForm"><header><div><p>SAVED GROUP</p><h2 id="groupEvidenceDialogTitle">Create Group</h2></div><button class="icon-button" id="groupEvidenceDialogClose" type="button" aria-label="Close">×</button></header><div class="sheet-body"><label>GROUP NAME <span aria-hidden="true">*</span><input id="groupEvidenceName" maxlength="80" required placeholder="e.g., Chinese Equities" /></label><fieldset><legend>ADD MEMBERS <span aria-hidden="true">*</span></legend><input id="groupEvidenceSymbolSearch" type="search" placeholder="Search symbol (e.g., 9988.HK)" autocomplete="off" /><div class="selected-member-chips" id="groupEvidenceSelectedChips"></div><p id="groupEvidenceChoicesStatus" role="status">Loading symbols…</p><div class="group-symbol-results" id="groupEvidenceSymbolChoices"></div></fieldset><p class="form-error" id="groupEvidenceFormError" role="alert" hidden></p></div><footer><button class="danger-button" id="groupEvidenceDelete" type="button" hidden>Delete Group</button><span></span><button class="quiet-button" id="groupEvidenceCancel" type="button">Cancel</button><button class="primary-button" id="groupEvidenceSave" type="submit">Create Group</button></footer></form></dialog>
     <dialog class="opportunity-sheet manage-groups-sheet" id="groupEvidenceManageDialog" aria-labelledby="groupEvidenceManageTitle"><section><header><div><p>GROUP MANAGEMENT</p><h2 id="groupEvidenceManageTitle">Manage Groups</h2></div><button class="icon-button" id="groupEvidenceManageClose" type="button" aria-label="Close">×</button></header><div class="sheet-body" id="groupEvidenceManageList"></div><footer><button class="primary-button" id="groupEvidenceManageNew" type="button">+ New Group</button><span></span><button class="quiet-button" id="groupEvidenceManageDone" type="button">Done</button></footer></section></dialog>
 
     <dialog class="workspace-dialog inbox-dialog" id="notificationInboxDialog" aria-labelledby="notificationInboxTitle"><section><header><div><p>DELIVERY HISTORY</p><h2 id="notificationInboxTitle">Notification Inbox</h2><span id="notificationInboxSummary">No unread notifications</span></div><div class="notification-inbox-header-actions"><button class="opportunity-dock-button dock-icon-button" id="notificationInboxDock" type="button" aria-label="Dock Inbox" title="Dock Inbox"></button><button class="icon-button" id="notificationInboxClose" type="button" aria-label="Close">×</button></div></header><p class="notification-inbox-empty" id="notificationInboxEmpty">No active notifications.</p><ul class="notification-inbox-list" id="notificationInboxList" aria-live="polite"></ul><footer><button class="quiet-button" type="button" id="notificationMarkAllRead" disabled>Mark all read</button><button class="danger-button" type="button" id="notificationClearInbox" disabled>Clear inbox</button></footer></section></dialog>
     <div class="notification-toast-host" id="notificationToastHost" aria-live="polite"></div>
-    <script src="/static/mrz-shell.js?v=structural-intelligence-20261123j" defer></script><script src="/static/operator-time.js?v=structural-intelligence-20261123j" defer></script><script src="/static/workspace-derivations.js?v=structural-intelligence-20261123j" defer></script><script src="/static/chart-viewport.js?v=structural-intelligence-20261123j" defer></script><script src="/static/docking.js?v=structural-intelligence-20261123j" defer></script><script src="/static/opportunity-map.js?v=structural-intelligence-20261123j" defer></script><script src="/static/opportunity-comparison.js?v=structural-intelligence-20261123j" defer></script><script src="/static/group-evidence.js?v=structural-intelligence-20261123j" defer></script><script src="/static/notifications.js?v=structural-intelligence-20261123j" defer></script><script src="/static/migration-path.js?v=structural-intelligence-20261123j" defer></script><script src="/static/workspace.js?v=structural-intelligence-20261123j" defer></script>
+    <script src="/static/interface-foundation.js?v=stdev-3ab" defer></script>
+    <script src="/static/zone-mapping.js?v=edgezm-2" defer></script>
+    <script src="/static/stdev-view.js?v=stdev-3ab" defer></script>
+    <script src="/static/symbol-investigation.js?v=stdev-3ab" defer></script>
+    <script src="/static/mrz-shell.js?v=stage5b-2" defer></script><script src="/static/operator-time.js?v=stage5b-2" defer></script><script src="/static/workspace-derivations.js?v=stage2-1" defer></script><script src="/static/chart-viewport.js?v=stage3a-1" defer></script><script src="/static/docking.js?v=stdev-3ab" defer></script><script src="/static/opportunity-map.js?v=stdev-3c" defer></script><script src="/static/opportunity-comparison.js?v=stage2-1" defer></script><script src="/static/group-radar.js?v=group-search-1" defer></script><script src="/static/group-evidence.js?v=group-search-1" defer></script><script src="/static/notifications.js?v=stdev-4" defer></script><script src="/static/migration-path.js?v=stage5b-4" defer></script><script src="/static/workspace.js?v=stdev-4" defer></script>
   </body>
 </html>

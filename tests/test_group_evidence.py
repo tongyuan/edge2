@@ -221,6 +221,33 @@ def mrz_activity_event(
 
 
 class GroupEvidenceTests(unittest.TestCase):
+    def test_radar_endpoint_cells_reconcile_counts_and_observation_references(self) -> None:
+        starts = ["10", "30", "10", "70", "50", "70", "30", "10", "10"]
+        ends = ["30", "10", "90", "50", "70", "90", "30", "30", None]
+        symbols = [f"TEST{i}" for i in range(len(starts))]
+        for period, days in (("24H", 1), ("5D", 5), ("20D", 20)):
+            with self.subTest(period=period):
+                start = AS_OF - timedelta(days=days)
+                rows = [endpoint(symbol, start_price=previous, comparison_at=start, current_at=AS_OF)
+                        for symbol, previous in zip(symbols, starts)]
+                observations = [location_observation(symbol, i, current, AS_OF)
+                                for i, (symbol, current) in enumerate(zip(symbols, ends)) if current]
+                observations.append(location_observation(symbols[2], 99, "50", start + timedelta(minutes=1)))
+                observations.append(location_observation("NOBASE", 100, "90", AS_OF))
+                response = build_all_groups_evidence(inputs(period, [
+                    group(1, "A", [*symbols, "NOBASE"]), group(2, "B", symbols[:1]),
+                ], endpoints=rows, location_observations=observations))
+                first, overlap = [item["location_flow"] for item in response["groups"]]
+                self.assertEqual(first["summary"], {"higher": 5, "lower": 2, "unchanged": 1, "unavailable": 2})
+                self.assertEqual((first["baseline_unavailable"], first["current_unavailable"]), (1, 1))
+                by_key = {cell["key"]: cell for cell in first["cells"]}
+                self.assertEqual(len(by_key), 7)
+                self.assertEqual(by_key["deep_discount:shallow_discount"]["count"], 2)
+                self.assertEqual(by_key["deep_discount:deep_premium"]["contributors"][0]["comparison_event_id"], "TEST2-then")
+                self.assertEqual(by_key["deep_discount:deep_premium"]["contributors"][0]["current_event_id"], observations[2].event_id)
+                self.assertEqual(overlap["cells"][0]["count"], 1)
+                self.assertEqual(sum(cell["count"] for cell in by_key.values()), 8)
+
     def test_location_flow_hides_unchanged_paths_but_counts_them(self) -> None:
         activity = {
             "records": [{
@@ -230,7 +257,7 @@ class GroupEvidenceTests(unittest.TestCase):
                 "occurred_at": "2026-11-08T07:00:00Z",
             }],
             "coverage": {"members": [
-                {"symbol": "A", "status": "changed"},
+                {"symbol": "A", "status": "changed", "comparison_location": "deep_discount", "latest_location": "shallow_discount"},
                 {
                     "symbol": "B",
                     "status": "no_change",
@@ -453,8 +480,7 @@ class GroupEvidenceTests(unittest.TestCase):
         self.assertEqual(migration_summary["unique_contributors"], fixture["migrations"]["unique_contributors"])
         self.assertEqual(migration_summary["event_count"], fixture["migrations"]["event_count"])
         self.assertEqual(payload["near_miss"]["active_episode_count"], 0)
-        self.assertEqual(payload["ote"]["status"], "not_connected")
-        self.assertIsNone(payload["ote"]["daily"])
+        self.assertNotIn("ote", payload)
 
     def test_repeat_migration_breadth_does_not_use_raw_event_count(self) -> None:
         fixture = FIXTURE["crypto_20d_repeat_migrations"]["migrations"]
@@ -525,14 +551,12 @@ class GroupEvidenceTests(unittest.TestCase):
         self.assertTrue(members["A"]["near_miss"]["active"])
         self.assertFalse(members["B"]["near_miss"]["active"])
 
-    def test_ote_not_connected_is_unavailable_not_zero(self) -> None:
-        group_row = group(1, "OTE", ["A"])
+    def test_group_evidence_does_not_advertise_the_retired_ote_tracker(self) -> None:
+        group_row = group(1, "Research", ["A"])
         payload = build_named_group_evidence(inputs("24H", [group_row]), group_row)
-        self.assertEqual(payload["ote"]["status"], "not_connected")
-        self.assertEqual(payload["ote"]["source"], "EDGE_BOT")
-        self.assertIsNone(payload["ote"]["daily"])
-        self.assertIsNone(payload["ote"]["weekly"])
-        self.assertIsNone(payload["members"][0]["ote"]["latest"])
+        self.assertNotIn("ote", payload)
+        self.assertNotIn("ote", payload["members"][0])
+        self.assertNotIn("ote", payload["activity"]["summary"]["by_tracker"])
 
     def test_equal_midpoint_route_migration_is_not_falsely_called_lower(self) -> None:
         row = migration("A", 1, "higher")
@@ -918,11 +942,19 @@ class GroupEvidenceTests(unittest.TestCase):
             "mrz": 1,
             "near_miss": 0,
             "activation": 1,
-            "ote": 0,
         })
         group_summary = payload["groups"][1]["activity"]["summary"]
         self.assertEqual(group_summary["by_event_type"]["MRZ_ACTIVATED"], 1)
         self.assertEqual(group_summary["by_event_type"]["MRZ_MIGRATED"], 1)
+        radar = payload["radar_tracker"]
+        self.assertEqual(radar["groups"], {"1": {"NM": 0, "ACT": 1, "MRZ": 0}, "2": {"NM": 0, "ACT": 1, "MRZ": 1}})
+        activation, = (record for record in radar["records"] if record["category"] == "ACT")
+        self.assertEqual(activation["group_ids"], ["1", "2"])
+        for group_summary in payload["groups"]:
+            migration = group_summary["migration_structure"]
+            self.assertEqual(group_summary["membership_total"], sum(migration[key] for key in (
+                "ascending", "descending", "transitional", "undetermined",
+            )))
 
     def test_near_miss_start_and_end_share_one_episode_identity(self) -> None:
         group_row = group(1, "Near Miss", ["A"])
@@ -959,6 +991,12 @@ class GroupEvidenceTests(unittest.TestCase):
             {record["lifecycle"] for record in payload["activity"]["records"]},
             {"started", "ended"},
         )
+        overview = build_all_groups_evidence(inputs("24H", [group_row, group(2, "Overlap", ["A"])], near_miss_episodes=[episode]))
+        self.assertEqual(overview["activity_summary"]["tracker_event_breakdown"]["near_miss"], 1)
+        record, = overview["radar_tracker"]["records"]
+        self.assertEqual(record["event_id"], episode["episode_key"])
+        self.assertEqual(record["group_ids"], ["1", "2"])
+        self.assertEqual(set(record["lifecycle_events"]), {"started", "ended"})
 
     def test_contract_has_no_stage_b_fields(self) -> None:
         request = inputs("24H", [group(1, "A", ["A"])])

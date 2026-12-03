@@ -2,9 +2,13 @@
   "use strict";
 
   const derive = globalObject.edgeWorkspaceDerivations;
+  const ui = globalObject.edgeInterface;
+  const query = () => new URLSearchParams(globalObject.location.search);
   const state = {
     scope: derive.parseGroupEvidenceState(globalObject.location?.search || ""),
     overview: null,
+    radarOpportunities: null,
+    radarBreadth: null,
     detail: null,
     opportunity: null,
     groups: [],
@@ -14,10 +18,8 @@
     requestId: 0,
     controller: null,
     lastSuccessful: new Map(),
-    recentLoaded: false,
-    sort: "recent",
+    sort: query().get("sort") === "name" ? "name" : "recent",
     activityDrawerOpen: new URLSearchParams(globalObject.location?.search || "").get("activity") === "open",
-    structuralEvidenceDrawer: null,
     mounted: false,
   };
   const $ = (selector) => globalObject.document.querySelector(selector);
@@ -68,39 +70,21 @@
   }
 
   function updateUrl(updates, { replace = false } = {}) {
-    const url = new URL(globalObject.location.href);
-    Object.entries(updates).forEach(([key, value]) => {
-      if (value === null || value === undefined || value === "") url.searchParams.delete(key);
-      else url.searchParams.set(key, String(value));
-    });
-    globalObject.history[replace ? "replaceState" : "pushState"]({}, "", url);
-    state.scope = derive.parseGroupEvidenceState(url.search);
-  }
-
-  function canonicalScopeUrl(extra = {}) {
-    return new URLSearchParams({
-      from: "watchlists",
-      group: state.scope.groupId,
-      window: state.scope.window,
-      return: `${globalObject.location.pathname}${globalObject.location.search}`,
-      ...extra,
-    });
+    const path = ui.updatePath(ui.currentPath(), updates);
+    ui.visit(path, { replace });
+    state.scope = derive.parseGroupEvidenceState(new URL(path, globalObject.location.origin).search);
   }
 
   function symbolUrl(symbol) {
-    const params = canonicalScopeUrl({ symbol });
-    return `/mrz/symbols?${params}`;
+    return ui.symbolPath(symbol, { group: state.scope.groupId, window: state.scope.window });
   }
 
-  function groupSymbolUrl(groupId, symbol) {
-    const params = new URLSearchParams({
-      symbol,
-      from: "watchlists",
+  function groupSymbolUrl(groupId, symbol, context = {}) {
+    return ui.symbolPath(symbol, {
       group: String(groupId),
       window: state.scope.window,
-      return: `${globalObject.location.pathname}${globalObject.location.search}`,
+      ...context,
     });
-    return `/mrz/symbols?${params}`;
   }
 
   function detailLink(label, href, className = "quiet-button") {
@@ -110,11 +94,12 @@
   }
 
   function setLoading(message = "Loading Group Radar…") {
+    $("#groupRadarSummary").hidden = true;
     const live = $("#groupEvidenceLive");
     live.hidden = false;
     live.className = "group-evidence-live";
     live.textContent = message;
-    $("#groupEvidenceContent").replaceChildren(node("div", "group-evidence-skeleton", message));
+    $("#groupEvidenceContent").replaceChildren(ui.status("loading", message, "group-evidence-skeleton"));
   }
 
   function setError(message) {
@@ -124,7 +109,7 @@
     live.setAttribute("role", "alert");
     live.textContent = message;
     const panel = node("section", "panel group-evidence-error");
-    panel.append(node("h2", "", "Radar unavailable"), node("p", "", message));
+    panel.append(node("h2", "", "Radar unavailable"), ui.status("error", message));
     const retry = node("button", "primary-button", "Retry");
     retry.type = "button";
     retry.addEventListener("click", load);
@@ -151,18 +136,25 @@
   }
 
   function openGroup(groupId) {
-    state.activityDrawerOpen = false;
-    state.structuralEvidenceDrawer = null;
-    updateUrl({ group: groupId, symbol: null, dimension: null, bucket: null, evidence: null });
-    state.recentLoaded = false;
-    load().then(() => $("#selectedGroupWorkspace")?.scrollIntoView({ block: "start", behavior: "smooth" }));
+    const id = String(groupId);
+    const expanded = query().get("expand") === id;
+    updateUrl({ expand: expanded ? null : id, member_filter: null, member_sort: null,
+      drawer: null, drawer_group: null, drawer_symbol: null, drawer_route: null, drawer_direction: null,
+      breadth_category: null, breadth_snapshot: null, breadth_snapshot_at: null, flow_as_of: null, flow_transition: null });
+    render();
+    Array.from(globalObject.document.querySelectorAll("[data-radar-trigger]"))
+      .find((control) => control.dataset.radarTrigger === `view:${id}`)?.focus({ preventScroll: true });
+  }
+
+  function updateMemberControl(key, value, controlId) {
+    updateUrl({ [key]: value }, { replace: true });
+    render();
+    globalObject.document.getElementById(controlId)?.focus({ preventScroll: true });
   }
 
   function openOpportunitySymbol(symbol) {
-    updateUrl({ symbol, compare: null, symbol_a: null, symbol_b: null, activity: null, dimension: null, bucket: null, evidence: null });
-    state.activityDrawerOpen = false;
-    render();
-    globalObject.scrollTo({ top: 0, behavior: "smooth" });
+    ui.saveScroll();
+    globalObject.location.assign(groupSymbolUrl(state.scope.groupId, symbol, { tab: "map" }));
   }
 
   function openComparison() {
@@ -177,87 +169,10 @@
 
   async function openActivity(groupId) {
     state.activityDrawerOpen = true;
-    updateUrl({ group: groupId, activity: "open", dimension: null, bucket: null, evidence: null });
+    updateUrl({ group: groupId, radar: state.scope.groupId === "all" ? ui.currentPath() : query().get("radar"),
+      activity: "open", dimension: null, bucket: null, evidence: null });
     await load();
     $("#groupActivityDrawer")?.focus();
-  }
-
-  function breadthCounts(group) {
-    const distribution = group.structural?.current_distribution;
-    if (!distribution) return null;
-    const discount = Number(distribution.deep_discount || 0) + Number(distribution.shallow_discount || 0);
-    const equilibrium = Number(distribution.at_eqm || 0);
-    const premium = Number(distribution.shallow_premium || 0) + Number(distribution.deep_premium || 0);
-    const unavailable = Number(distribution.unavailable || 0);
-    return { premium, equilibrium, discount, unavailable, eligible: premium + equilibrium + discount };
-  }
-
-  function renderBreadth(group) {
-    const counts = breadthCounts(group);
-    if (!counts || !counts.eligible) return node("span", "radar-unavailable", "Unavailable");
-    const wrap = node("div", "breadth-cell");
-    const bar = node("div", "breadth-bar");
-    [["premium", "Premium"], ["equilibrium", "Equilibrium"], ["discount", "Discount"]].forEach(([bucket, label]) => {
-      const segment = node("span", bucket);
-      segment.style.width = `${percent(counts[bucket], counts.eligible)}%`;
-      segment.title = `${label} ${counts[bucket]} (${Math.round(percent(counts[bucket], counts.eligible))}%)`;
-      bar.append(segment);
-    });
-    const values = node("span", "breadth-values", `${counts.premium} / ${counts.equilibrium} / ${counts.discount} (P / E / D)`);
-    const coverage = node("small", "breadth-coverage", counts.unavailable
-      ? `${counts.eligible} eligible · ${counts.unavailable} unavailable`
-      : `${counts.eligible} / ${counts.eligible} eligible`);
-    if (counts.unavailable) wrap.title = `${counts.unavailable} member(s) unavailable and excluded from the IPDA breadth denominator.`;
-    wrap.append(bar, values, coverage);
-    return wrap;
-  }
-
-  function directionMetric(higher, lower, empty = "—") {
-    if (higher === undefined || lower === undefined) return node("span", "radar-unavailable", "Unavailable");
-    const wrap = node("span", "direction-metric");
-    wrap.append(
-      node("span", "lower", `↓ ${Number(lower) || 0}`),
-      node("span", "higher", `↑ ${Number(higher) || 0}`),
-    );
-    if (!higher && !lower) wrap.setAttribute("aria-label", empty === "—" ? "No higher or lower movement" : empty);
-    return wrap;
-  }
-
-  function renderActivitySummary() {
-    const target = $("#groupActivitySummary");
-    if (!target) return;
-    target.replaceChildren();
-    const summary = state.overview?.activity_summary;
-    if (!summary) {
-      target.hidden = true;
-      return;
-    }
-    const cards = [
-      {
-        label: "Groups with activity",
-        value: `${summary.groups_with_activity} / ${summary.group_count}`,
-        detail: "Unique groups",
-        tone: "groups",
-      },
-      {
-        label: "IPDA location changes",
-        value: summary.ipda_location_change_symbols,
-        detail: `${summary.ipda_moved_lower_symbols} lower · ${summary.ipda_moved_higher_symbols} higher · unique symbols`,
-        tone: "ipda",
-      },
-      {
-        label: "New tracker events",
-        value: summary.new_tracker_events,
-        detail: `MRZ ${summary.tracker_event_breakdown.mrz} · Near Miss ${summary.tracker_event_breakdown.near_miss} · Activation ${summary.tracker_event_breakdown.activation || 0}`,
-        tone: "events",
-      },
-    ];
-    cards.forEach((item) => {
-      const card = node("article", `activity-summary-card ${item.tone}`);
-      card.append(node("strong", "", item.value), node("span", "", item.label), node("small", "", item.detail));
-      target.append(card);
-    });
-    target.hidden = false;
   }
 
   function sortedOverviewGroups(groups) {
@@ -274,107 +189,6 @@
       }
       return left.name.localeCompare(right.name) || Number(left.id) - Number(right.id);
     });
-  }
-
-  function activityCell(group) {
-    const activity = group.activity || {};
-    const summary = activity.summary || {};
-    const coverage = activity.coverage?.ipda || {};
-    const button = node("button", `group-activity-button ${activity.status || "insufficient_data"}`);
-    button.type = "button";
-    button.setAttribute("aria-label", `Open ${group.name} activity for the last ${state.scope.window}`);
-    if (activity.status === "changed") {
-      const parts = [];
-      if (summary.ipda_location_change_count) parts.push(`${summary.ipda_location_change_count} IPDA change${summary.ipda_location_change_count === 1 ? "" : "s"}`);
-      if (summary.by_tracker?.mrz) parts.push(`${summary.by_tracker.mrz} MRZ`);
-      if (summary.by_tracker?.near_miss) parts.push(`${summary.by_tracker.near_miss} Near Miss`);
-      button.append(node("strong", "", parts.slice(0, 2).join(" · ") || `${summary.record_count} recorded changes`));
-      if (parts.length > 2) button.append(node("small", "", `+ ${parts.length - 2} more tracker type${parts.length - 2 === 1 ? "" : "s"}`));
-    } else if (activity.status === "no_change") {
-      button.append(node("strong", "", "No verified change"), node("small", "", `${coverage.fresh_comparable} / ${coverage.member_total} fresh comparisons`));
-    } else {
-      button.append(node("strong", "", "Insufficient data"), node("small", "", `${coverage.fresh_comparable || 0} / ${coverage.member_total || group.membership_total} fresh comparisons`));
-    }
-    button.addEventListener("click", (event) => {
-      event.stopPropagation();
-      openActivity(group.id).catch((error) => setError(error.message));
-    });
-    return button;
-  }
-
-  function structuralEventCounts(group) {
-    const summary = group.activity?.summary || {};
-    const byType = summary.by_event_type || {};
-    return {
-      near_miss: Number(summary.near_miss_episode_count || 0),
-      activation: Number(byType.MRZ_ACTIVATED || 0),
-      migration: Number(byType.MRZ_MIGRATED || 0),
-    };
-  }
-
-  function structuralEventBadge(group, kind, label, count) {
-    const eventName = kind === "near_miss" ? "Near Miss" : kind === "activation" ? "MRZ Activation" : "MRZ Migration";
-    const button = node("button", `structural-event-badge ${kind}${count ? "" : " empty"}`);
-    button.type = "button";
-    button.disabled = count === 0;
-    button.append(node("span", "", label), node("strong", "", String(count)));
-    button.setAttribute(
-      "aria-label",
-      count
-        ? `${group.name}, ${eventName}, ${count} event${count === 1 ? "" : "s"} in ${state.scope.window}. Click to inspect.`
-        : `${group.name}, no qualifying ${eventName} events in ${state.scope.window}.`,
-    );
-    button.title = count
-      ? `${label} — ${count} event${count === 1 ? "" : "s"}\n${count} ${eventName.toLowerCase()} event${count === 1 ? "" : "s"} in the selected ${state.scope.window} period. Click to inspect.`
-      : `${label} — no qualifying events in ${state.scope.window}`;
-    if (count) {
-      button.addEventListener("click", (event) => {
-        event.stopPropagation();
-        openStructuralEvidence(group, kind).catch((error) => setError(error.message));
-      });
-    }
-    return button;
-  }
-
-  function renderOverviewTable() {
-    const section = node("section", "radar-overview");
-    const tableWrap = node("div", "radar-table-wrap");
-    const table = node("table", "radar-table");
-    const head = node("thead", "");
-    head.innerHTML = `<tr><th>Group</th><th>Members</th><th>IPDA Breadth (P / E / D)</th><th>Location Flow (${state.scope.window})</th><th>Structural Events (${state.scope.window})</th><th aria-label="Open"></th></tr>`;
-    const body = node("tbody", "");
-    const groups = sortedOverviewGroups([...(state.overview?.groups || [])]);
-    groups.forEach((group) => {
-      const row = node("tr", "");
-      row.tabIndex = 0;
-      row.dataset.groupId = group.id;
-      if (String(group.id) === String(state.scope.groupId)) row.classList.add("selected");
-      const nameCell = node("td", "group-name-cell");
-      nameCell.append(node("span", "group-initial", group.name.slice(0, 2).toUpperCase()), node("strong", "", group.name));
-      const memberCell = node("td", "", group.membership_total);
-      const breadthCell = node("td", ""); breadthCell.append(renderBreadth(group));
-      const flow = group.activity?.summary || {};
-      const flowCell = node("td", "location-flow-cell"); flowCell.append(directionMetric(flow.moved_higher_symbols, flow.moved_lower_symbols));
-      const eventCell = node("td", "structural-events-cell");
-      const counts = structuralEventCounts(group);
-      eventCell.append(
-        structuralEventBadge(group, "near_miss", "NM", counts.near_miss),
-        structuralEventBadge(group, "activation", "ACT", counts.activation),
-        structuralEventBadge(group, "migration", "MRZ", counts.migration),
-      );
-      const open = node("td", "radar-open-cell"); open.append(node("span", "", "Open"));
-      row.append(nameCell, memberCell, breadthCell, flowCell, eventCell, open);
-      row.addEventListener("click", () => openGroup(group.id));
-      row.addEventListener("keydown", (event) => { if (event.target === row && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); openGroup(group.id); } });
-      body.append(row);
-    });
-    if (!groups.length) {
-      const row = node("tr", "");
-      const cell = node("td", "radar-empty", state.overview?.groups?.length ? "No groups match this search." : "No saved groups. Create a group to begin.");
-      cell.colSpan = 6; row.append(cell); body.append(row);
-    }
-    table.append(head, body); tableWrap.append(table); section.append(tableWrap);
-    return section;
   }
 
   function evidenceCard(kind, title, value, supporting, tone) {
@@ -572,13 +386,14 @@
     state.activityDrawerOpen = false;
     updateUrl({ activity: null }, { replace: true });
     render();
+    $("#groupEvidenceBack")?.focus();
   }
 
   function renderActivityDrawer(payload) {
     const drawer = node("aside", "group-activity-drawer");
     drawer.id = "groupActivityDrawer";
     drawer.tabIndex = -1;
-    drawer.setAttribute("aria-labelledby", "groupActivityDrawerTitle");
+    ui.configureDrawer(drawer, { labelledBy: "groupActivityDrawerTitle", close: closeActivityDrawer });
     const header = node("header", "activity-drawer-header");
     const identity = node("div", "");
     identity.append(node("p", "", payload.group.name), node("h2", "", `Group Activity — Last ${state.scope.window}`));
@@ -662,168 +477,73 @@
     return drawer;
   }
 
-  function closeStructuralEvidence() {
-    state.structuralEvidenceDrawer = null;
-    render();
+  function radarDrawer() {
+    const params = query();
+    const kind = params.get("drawer");
+    const groupId = params.get("drawer_group");
+    const category = { migration: "MRZ", activation: "ACT", near_miss: "NM", mss: "MSS", stdev: "SD" }[kind];
+    if (category) {
+      const direction = params.get("drawer_direction") || "all";
+      const candidates = { route: ["all", "BTD", "STR"], timeframe: ["any", "D", "W", "both"], depth: ["1", "2", "3", "4"] };
+      const stdevFilters = Object.fromEntries(Object.entries(candidates).map(([key, values]) => {
+        const value = params.get(`stdev_${key}`);
+        return [key, values.includes(value) ? value : values[0]];
+      }));
+      return { type: "tracker", category, groupId, symbol: params.get("drawer_symbol"),
+        direction: direction === "unchanged" ? "same_midpoint" : direction, stdevFilters };
+    }
+    if (kind === "unique" || (kind === "group" && groupId)) return { type: kind, groupId, route: params.get("drawer_route") };
+    if (kind === "location-flow" && groupId) return { type: kind, groupId, transition: params.get("flow_transition") };
+    if (kind === "breadth") return { type: kind, groupId, category: params.get("breadth_category") };
+    if (kind === "coverage") return { type: kind };
+    return null;
   }
 
-  async function openStructuralEvidence(group, kind) {
-    const token = `${group.id}:${kind}:${state.scope.window}:${Date.now()}`;
-    state.structuralEvidenceDrawer = { token, group, kind, status: "loading", direction: "all" };
-    render();
+  function flowSnapshot() {
     try {
-      const response = await globalObject.fetch(
-        `/api/group-evidence/${encodeURIComponent(group.id)}?window=${encodeURIComponent(state.scope.window)}`,
-        { cache: "no-store" },
-      );
-      if (!response.ok) throw new Error("Canonical structural evidence is unavailable.");
-      if (state.structuralEvidenceDrawer?.token !== token) return;
-      state.structuralEvidenceDrawer = {
-        ...state.structuralEvidenceDrawer,
-        status: "ready",
-        detail: await response.json(),
-      };
-    } catch (error) {
-      if (state.structuralEvidenceDrawer?.token !== token) return;
-      state.structuralEvidenceDrawer = {
-        ...state.structuralEvidenceDrawer,
-        status: "error",
-        message: error.message || "Canonical structural evidence is unavailable.",
-      };
+      const at = query().get("flow_as_of");
+      const drawer = radarDrawer();
+      if (!at || drawer?.type !== "location-flow") return null;
+      const saved = JSON.parse(globalObject.sessionStorage.getItem("edge.radar.location-flow"));
+      const group = state.overview?.groups.find((item) => String(item.id) === drawer.groupId);
+      return saved?.groupId === drawer.groupId && saved.window.as_of === at &&
+        saved.period === state.scope.window && saved.updatedAt === group?.updated_at ? saved : null;
+    } catch { return null; }
+  }
+
+  function openRadarDrawer(drawer) {
+    const category = { MRZ: "migration", ACT: "activation", NM: "near_miss", MSS: "mss", SD: "stdev" }[drawer.category];
+    const breadth = drawer.type === "breadth" ? state.radarBreadth : null;
+    const group = drawer.type === "location-flow"
+      ? state.overview.groups.find((item) => String(item.id) === drawer.groupId) : null;
+    const window = state.overview.window;
+    if (group) {
+      try { globalObject.sessionStorage.setItem("edge.radar.location-flow", JSON.stringify({
+        groupId: drawer.groupId, updatedAt: group.updated_at, period: state.scope.window,
+        window, flow: group.location_flow,
+      })); } catch { /* optional storage */ }
     }
+    updateUrl({ flow_as_of: group ? window.as_of : null, flow_transition: drawer.transition,
+      drawer: category || drawer.type, drawer_group: drawer.groupId, drawer_symbol: drawer.symbol, drawer_route: drawer.route,
+      drawer_direction: null, stdev_route: null, stdev_timeframe: null, stdev_depth: null,
+      breadth_category: drawer.type === "breadth" ? drawer.category : null,
+      breadth_snapshot: breadth?.checkpoint, breadth_snapshot_at: breadth?.as_of });
     render();
-    $("#structuralEvidenceDrawer")?.focus();
   }
 
-  function drawerEvidenceLink(groupId, symbol, _eventId, _nearMiss = false) {
-    const link = node("a", "structural-evidence-link", "Open →");
-    link.href = groupSymbolUrl(groupId, symbol);
-    return link;
-  }
-
-  function evidenceDrawerTable(headers) {
-    const wrap = node("div", "structural-evidence-table-wrap");
-    const table = node("table", "structural-evidence-table");
-    const head = node("thead", "");
-    const row = node("tr", "");
-    headers.forEach((header) => row.append(node("th", "", header)));
-    head.append(row);
-    const body = node("tbody", "");
-    table.append(head, body);
-    wrap.append(table);
-    return { wrap, body };
-  }
-
-  function nearMissEvents(detail) {
-    const comparison = new Date(detail.window.comparison_at).getTime();
-    const asOf = new Date(detail.window.as_of).getTime();
-    return (detail.near_miss?.episodes || []).filter((episode) => {
-      const started = new Date(episode.started_at).getTime();
-      const ended = episode.ended_at ? new Date(episode.ended_at).getTime() : Number.NaN;
-      return (started > comparison && started <= asOf)
-        || (Number.isFinite(ended) && ended > comparison && ended <= asOf);
-    }).sort((left, right) => new Date(right.candidate_timestamp || right.started_at) - new Date(left.candidate_timestamp || left.started_at));
-  }
-
-  function renderMigrationDrawerBody(drawer, detail, drawerState) {
-    const summary = detail.directional.mrz_migrations.summary;
-    const directionMap = { all: null, higher: "higher", lower: "lower", unchanged: "same_midpoint", unknown: "unknown" };
-    const metrics = node("div", "structural-evidence-metrics migration-metrics");
-    [
-      ["all", "Total", summary.event_count],
-      ["higher", "Higher", summary.higher_events],
-      ["lower", "Lower", summary.lower_events],
-      ["unchanged", "Unchanged", summary.same_midpoint_events],
-      ["unknown", "Unknown", summary.unknown_events],
-    ].forEach(([direction, label, value]) => {
-      if (direction === "unknown" && !value) return;
-      const button = node("button", `${direction}${drawerState.direction === direction ? " selected" : ""}`);
-      button.type = "button";
-      button.setAttribute("aria-pressed", String(drawerState.direction === direction));
-      button.append(node("span", "", label), node("strong", "", String(value)));
-      button.addEventListener("click", () => { state.structuralEvidenceDrawer.direction = direction; render(); });
-      metrics.append(button);
-    });
-    drawer.append(metrics);
-    const selectedDirection = directionMap[drawerState.direction];
-    const events = (detail.directional.mrz_migrations.events || []).filter((event) => !selectedDirection || event.direction === selectedDirection);
-    const unique = new Set(events.map((event) => event.symbol)).size;
-    drawer.append(node("p", "structural-evidence-summary", `${events.length} event${events.length === 1 ? "" : "s"} · ${unique} unique symbol${unique === 1 ? "" : "s"}`));
-    const { wrap, body } = evidenceDrawerTable(["Symbol", "Time (UTC−4)", "Previous MRZ", "Next MRZ", "Direction", "Evidence"]);
-    events.forEach((event) => {
-      const row = node("tr", "");
-      const direction = event.direction === "same_midpoint" ? "Unchanged" : titleCase(event.direction);
-      const evidence = node("td", ""); evidence.append(drawerEvidenceLink(detail.group.id, event.symbol, event.event_key));
-      row.append(
-        node("td", "symbol", event.symbol),
-        node("td", "", exactTime(event.occurred_at)),
-        node("td", "", `${text(event.old_lower)}–${text(event.old_upper)}`),
-        node("td", "", `${text(event.new_lower)}–${text(event.new_upper)}`),
-        node("td", `direction ${event.direction}`, direction),
-        evidence,
-      );
-      body.append(row);
-    });
-    drawer.append(wrap);
-  }
-
-  function renderActivationDrawerBody(drawer, detail) {
-    const events = (detail.activity.records || []).filter((event) => event.event_type === "MRZ_ACTIVATED");
-    const unique = new Set(events.map((event) => event.symbol)).size;
-    const metrics = node("div", "structural-evidence-metrics");
-    [["Total", events.length], ["Unique symbols", unique]].forEach(([label, value]) => { const item = node("div", ""); item.append(node("span", "", label), node("strong", "", String(value))); metrics.append(item); });
-    drawer.append(metrics);
-    const { wrap, body } = evidenceDrawerTable(["Symbol", "Route", "Activated MRZ", "Activation time", "Evidence"]);
-    events.forEach((event) => {
-      const row = node("tr", ""); const evidence = node("td", ""); evidence.append(drawerEvidenceLink(detail.group.id, event.symbol, event.source_event_id));
-      row.append(node("td", "symbol", event.symbol), node("td", "", event.route_owner), node("td", "", `${text(event.next_lower)}–${text(event.next_upper)}`), node("td", "", exactTime(event.occurred_at)), evidence); body.append(row);
-    });
-    drawer.append(wrap);
-  }
-
-  function renderNearMissDrawerBody(drawer, detail) {
-    const events = nearMissEvents(detail);
-    const unique = new Set(events.map((event) => event.symbol)).size;
-    const metrics = node("div", "structural-evidence-metrics");
-    [["Total", events.length], ["Unique symbols", unique]].forEach(([label, value]) => { const item = node("div", ""); item.append(node("span", "", label), node("strong", "", String(value))); metrics.append(item); });
-    drawer.append(metrics);
-    const { wrap, body } = evidenceDrawerTable(["Symbol", "Route", "Candidate range", "% Deviation", "Observed", "Evidence"]);
-    events.forEach((event) => {
-      const row = node("tr", ""); const evidence = node("td", ""); evidence.append(drawerEvidenceLink(detail.group.id, event.symbol, event.candidate_event_id, true));
-      row.append(
-        node("td", "symbol", event.symbol),
-        node("td", "", event.route_owner),
-        node("td", "", `${text(event.candidate_lower)}–${text(event.candidate_upper)}`),
-        node("td", "", event.minimum_required_allowance_pct == null ? "Unknown" : `${event.minimum_required_allowance_pct}%`),
-        node("td", "", exactTime(event.candidate_timestamp || event.started_at)),
-        evidence,
-      ); body.append(row);
-    });
-    drawer.append(wrap);
-  }
-
-  function renderStructuralEvidenceDrawer(drawerState) {
-    const overlay = node("div", "structural-evidence-overlay");
-    const drawer = node("aside", "structural-evidence-drawer");
-    drawer.id = "structuralEvidenceDrawer";
-    drawer.tabIndex = -1;
-    const label = drawerState.kind === "near_miss" ? "Near Miss" : drawerState.kind === "activation" ? "MRZ Activation" : "MRZ Migration";
-    const header = node("header", "structural-evidence-header");
-    header.append(node("h2", "", `${drawerState.group.name} · ${label} (${state.scope.window})`));
-    const close = node("button", "icon-button", "×"); close.type = "button"; close.setAttribute("aria-label", "Close structural evidence"); close.addEventListener("click", closeStructuralEvidence); header.append(close); drawer.append(header);
-    if (drawerState.status === "loading") drawer.append(node("p", "structural-evidence-loading", "Loading canonical evidence…"));
-    else if (drawerState.status === "error") drawer.append(node("p", "structural-evidence-loading", drawerState.message));
-    else if (drawerState.detail) {
-      if (drawerState.kind === "migration") renderMigrationDrawerBody(drawer, drawerState.detail, drawerState);
-      else if (drawerState.kind === "activation") renderActivationDrawerBody(drawer, drawerState.detail);
-      else renderNearMissDrawerBody(drawer, drawerState.detail);
-      const footer = node("footer", "structural-evidence-footer");
-      const open = node("button", "primary-button", "View in Group Evolution →"); open.type = "button"; open.addEventListener("click", () => { state.structuralEvidenceDrawer = null; openGroup(drawerState.group.id); }); footer.append(open); drawer.append(footer);
-    }
-    overlay.addEventListener("click", (event) => { if (event.target === overlay) closeStructuralEvidence(); });
-    drawer.addEventListener("keydown", (event) => { if (event.key === "Escape") closeStructuralEvidence(); });
-    overlay.append(drawer);
-    return overlay;
+  function closeRadarDrawer() {
+    const drawer = radarDrawer();
+    if (!drawer) return;
+    const scrollTop = globalObject.scrollY;
+    const groupKey = drawer.groupId ? `:${drawer.groupId}` : "";
+    const key = drawer.type === "coverage" ? drawer.type : `${drawer.type}${groupKey}${drawer.symbol ? `:${drawer.symbol}` : ""}:${drawer.transition || drawer.category || drawer.route}`;
+    updateUrl({ drawer: null, drawer_group: null, drawer_symbol: null, drawer_route: null, drawer_direction: null,
+      flow_as_of: null, flow_transition: null, breadth_category: null, breadth_snapshot: null, breadth_snapshot_at: null,
+      stdev_route: null, stdev_timeframe: null, stdev_depth: null }, { replace: true });
+    render();
+    const triggers = globalObject.document.querySelectorAll("[data-radar-trigger]");
+    Array.from(triggers).find((control) => control.dataset.radarTrigger === key)?.focus({ preventScroll: true });
+    globalObject.scrollTo({ top: scrollTop, behavior: "instant" });
   }
 
   function renderNamedGroup(payload) {
@@ -935,12 +655,6 @@
     return workspace;
   }
 
-  function renderDetails() {
-    const body = $("#groupEvidenceDetailsBody"); body.replaceChildren(); const payload = state.detail || state.overview; if (!payload) return; const grid = node("dl", "evidence-detail-grid");
-    const values = payload.scope === "named_group" ? [["As of", exactTime(payload.window.as_of)], ["Comparison", exactTime(payload.window.comparison_at)], ["Members", payload.group.member_count], ["Structural comparable", ratio(payload.coverage.structural_comparable, payload.group.member_count)], ["Current locations available", ratio(payload.coverage.structural_current_available, payload.group.member_count)], ["Fresh observations", ratio(payload.coverage.structural_fresh_in_window, payload.coverage.structural_comparable)], ["Latest relevant evidence", exactTime(payload.latest_relevant_evidence_at)], ["Membership updated", exactTime(payload.group.updated_at)]] : [["As of", exactTime(payload.window.as_of)], ["Comparison", exactTime(payload.window.comparison_at)], ["Saved groups", payload.scope_totals.group_count], ["Member slots", payload.scope_totals.member_slots], ["Unique symbols", payload.scope_totals.unique_members], ["Canonical migrations", payload.scope_totals.canonical_migration_events]];
-    values.forEach(([label, value]) => { grid.append(node("dt", "", label), node("dd", "", text(value))); }); const limitations = node("ul", "evidence-limitations"); (payload.limitations || []).forEach((item) => limitations.append(node("li", "", item))); body.append(grid, limitations);
-  }
-
   function render() {
     const wrapper = node("div", "radar-content");
     const main = node("div", "radar-content-main");
@@ -949,7 +663,56 @@
     const comparison = namedGroup ? comparisonSelection() : { active: false };
     const view = comparison.active ? "comparison" : selectedSymbol ? "symbol" : namedGroup ? "group" : "overview";
     main.classList.add(`${view}-workspace-mode`);
-    if (view === "overview") main.append(renderOverviewTable());
+    const summary = $("#groupRadarSummary");
+    summary.hidden = view !== "overview";
+    let drawer;
+    if (view === "overview") {
+      const radar = globalObject.edgeGroupRadar.render(state.overview, {
+        groups: sortedOverviewGroups([...(state.overview?.groups || [])]),
+        savedGroups: state.groups,
+        window: state.scope.window,
+        opportunities: state.radarOpportunities,
+        breadth: state.radarBreadth?.windows[state.scope.window],
+        breadthAsOf: state.radarBreadth?.as_of,
+        pinnedCheckpoint: query().has("checkpoint") && query().get("checkpoint") !== "latest",
+        filter: query().get("radar_filter"),
+        search: query().get("radar_search"),
+        onSearch: (value) => updateUrl({ radar_search: value.trim() ? value : null }, { replace: true }),
+        drawer: radarDrawer(),
+        flowSnapshot: flowSnapshot(),
+        onFlowTransition: (transition) => {
+          updateUrl({ flow_transition: transition }, { replace: true });
+          render();
+          Array.from(globalObject.document.querySelectorAll("[data-flow-transition]"))
+            .find((item) => item.dataset.flowTransition === transition)?.focus({ preventScroll: true });
+        },
+        expandedGroup: query().get("expand"),
+        memberFilter: query().get("member_filter"),
+        memberSort: query().get("member_sort"),
+        onMemberFilter: (value, control) => updateMemberControl("member_filter", value, control),
+        onMemberSort: (value, control) => updateMemberControl("member_sort", value, control),
+        onEditGroup: (id) => openEditor(state.groups.find((group) => String(group.id) === String(id))),
+        onRetry: load,
+        onGroup: openGroup,
+        onDrawer: openRadarDrawer,
+        onCloseDrawer: closeRadarDrawer,
+        onStdevFilter: (key, value) => updateUrl({ [`stdev_${key}`]: value }, { replace: true }),
+        onDirection: (direction) => {
+          updateUrl({ drawer_direction: direction }, { replace: true });
+          render();
+          $("#groupRadarDrawer .radar3-directions [aria-pressed=true]")?.focus({ preventScroll: true });
+        },
+        onFilter: (filter) => {
+          const trigger = globalObject.document.activeElement?.dataset.radarTrigger;
+          updateUrl({ radar_filter: filter === "all" ? null : filter });
+          render();
+          if (trigger) Array.from(globalObject.document.querySelectorAll("[data-radar-trigger]"))
+            .find((control) => control.dataset.radarTrigger === trigger)?.focus({ preventScroll: true });
+        },
+      });
+      main.append(radar.main);
+      drawer = radar.drawer;
+    }
     else if (view === "group") main.append(renderNamedGroup(state.detail));
     else if (view === "symbol") main.append(renderSymbolWorkspace(state.detail, selectedSymbol));
     else main.append(renderComparisonWorkspace(state.detail));
@@ -958,10 +721,12 @@
       wrapper.classList.add("activity-open");
       wrapper.append(renderActivityDrawer(state.detail));
     }
-    if (state.structuralEvidenceDrawer && view === "overview") {
-      wrapper.append(renderStructuralEvidenceDrawer(state.structuralEvidenceDrawer));
-    }
+    if (drawer) wrapper.append(drawer);
+    const route = $(".group-evidence-route");
+    route.classList.toggle("radar3-active", view === "overview");
+    route.classList.toggle("radar3-drawer-open", Boolean(drawer));
     $("#groupEvidenceContent").replaceChildren(wrapper);
+    if (drawer) $("#groupRadarDrawer").focus({ preventScroll: true });
     if (namedGroup && globalObject.edgeOpportunityMap) {
       const groupSummary = (state.opportunity?.groups || []).find((item) => String(item.id) === String(state.detail.group.id));
       if (view === "group") {
@@ -1009,12 +774,12 @@
         });
       }
     }
-    if (view === "overview") renderActivitySummary(); else $("#groupActivitySummary").hidden = true;
     const toolbar = $(".radar-toolbar"); if (toolbar) toolbar.hidden = view !== "overview";
-    const details = $("#groupEvidenceDetails"); if (details) details.hidden = view !== "overview";
-    $("#groupEvidenceTitle").textContent = view === "comparison" ? "Opportunity Comparison" : view === "symbol" ? "Opportunity Intelligence" : view === "group" ? "Group Evolution" : "Group Radar";
-    $("#groupEvidenceScope").textContent = view === "comparison" ? "Shared chronology · Independent price scales" : view === "symbol" ? "Time – Price · Structural Context · Migration Evidence" : view === "group" ? "Location Flow · Migration Structure · Structural Developments" : "Opportunity discovery · Event evolution";
-    $("#groupEvidenceGroupCount").textContent = `Groups (${state.overview?.scope_totals?.group_count || 0})`; $("#groupEvidenceAsOf").textContent = exactTime((state.detail || state.overview)?.window?.as_of); $("#groupEvidenceEdit").hidden = true; $("#groupEvidenceBack").hidden = true;
+    ui.pageHeader($("#groupEvidenceTitle"), $("#groupEvidenceScope"),
+      view === "comparison" ? "Opportunity Comparison" : view === "symbol" ? "Opportunity Intelligence" : view === "group" ? "Group Evolution" : "Opportunity Discovery",
+      view === "comparison" ? "Shared chronology · Independent price scales" : view === "symbol" ? "Time – Price · Structural Context · Migration Evidence" : view === "group" ? "Location Flow · Structure Health · Structural Developments" : "");
+    $("#groupRadarBreadcrumb").textContent = view === "overview" ? "EDGE Intel / Group Radar" : "GROUP RADAR";
+    $("#groupEvidenceAsOf").textContent = exactTime((state.detail || state.overview)?.window?.as_of); $("#groupEvidenceEdit").hidden = true; $("#groupEvidenceBack").hidden = view !== "group";
     globalObject.document.querySelectorAll(".group-evolution-header-control").forEach((item) => item.remove());
     if (view === "group") {
       const picker = node("label", "group-evolution-header-control group-evolution-picker", "Group");
@@ -1026,43 +791,125 @@
       select.addEventListener("change", () => { updateUrl({ group: select.value, symbol: null }); state.detail = null; load(); });
       picker.append(select);
       const evidence = node("a", "group-evolution-header-control group-evolution-canonical-link", "Canonical Evidence");
-      evidence.href = `/mrz/events?group=${encodeURIComponent(state.detail.group.id)}`;
+      evidence.href = ui.updatePath("/mrz/events", { group: state.detail.group.id, return: ui.currentPath() });
       const actions = $(".radar-header-actions"); actions?.prepend(picker); actions?.append(evidence);
     }
-    globalObject.document.querySelectorAll("[data-group-window]").forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.groupWindow === state.scope.window)));
+    ui.segmented($(".radar-header-actions .location-window-selector"), "[data-group-window]", (button) => button.dataset.groupWindow === state.scope.window);
+    $("#groupEvidenceSort").value = state.sort;
     const live = $("#groupEvidenceLive"); live.className = "group-evidence-live"; live.hidden = view !== "overview"; live.textContent = state.detail?.status === "partial" || state.overview?.status === "partial" ? "Group data loaded with one or more unavailable dimensions." : "Group data loaded.";
     $(".radar-as-of").hidden = view === "group";
-    if (view === "overview") renderDetails(); updateManageMenuState();
+    updateManageMenuState();
   }
 
-  async function loadGroups() {
-    const response = await globalObject.fetch("/api/groups", { cache: "no-store" }); if (!response.ok) throw new Error("Saved groups unavailable."); state.groups = (await response.json()).groups || []; return state.groups;
+  async function loadGroups(fetchOptions) {
+    const response = await globalObject.fetch("/api/groups", fetchOptions);
+    if (!response.ok) throw new Error("Saved group membership unavailable.");
+    const { groups } = await response.json();
+    if (!Array.isArray(groups)) throw new Error("Saved group membership unavailable.");
+    return groups;
+  }
+
+  async function loadRadarOpportunities(overview, window, fetchOptions) {
+    const params = new URLSearchParams({ tracker_window: window });
+    if (overview.window?.as_of) params.set("tracker_as_of", overview.window.as_of);
+    const checkpoint = query().get("checkpoint");
+    if (checkpoint) params.set("checkpoint", checkpoint);
+    try {
+      const response = await globalObject.fetch(`/api/group-opportunities?${params}`, fetchOptions);
+      if (!response.ok) return null;
+      const readout = await response.json();
+      const groups = new Map(readout.groups.map((group) => [String(group.group_id), group]));
+      if (groups.size !== overview.groups.length
+        || overview.groups.some((group) => {
+          const linked = groups.get(String(group.id));
+          return linked?.member_count !== group.membership_total
+            || linked.membership_updated_at !== group.updated_at;
+        })
+        || readout.tracker?.window !== window
+        || Date.parse(readout.tracker.as_of) !== Date.parse(overview.window.as_of)
+        || (checkpoint && checkpoint !== "latest" && checkpoint !== readout.checkpoint)) return null;
+      return readout;
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      return null;
+    }
+  }
+
+  async function loadRadarBreadth(overview, fetchOptions) {
+    const queryParams = query();
+    const hasBreadthDrawer = queryParams.get("drawer") === "breadth";
+    const checkpoint = (hasBreadthDrawer && queryParams.get("breadth_snapshot")) || queryParams.get("checkpoint");
+    const cutoff = (hasBreadthDrawer && queryParams.get("breadth_snapshot_at")) || queryParams.get("breadth_as_of") || overview.window.as_of;
+    const matches = (data) => {
+      const groups = data?.windows?.["24H"]?.groups;
+      return groups && Object.keys(groups).length === overview.groups.length
+        && overview.groups.every((group) => {
+          const linked = groups[String(group.id)];
+          return linked?.member_count === group.membership_total && linked.membership_updated_at === group.updated_at;
+        })
+        && (!checkpoint || checkpoint === "latest" || checkpoint === data.checkpoint)
+        && Date.parse(cutoff) === Date.parse(data.as_of) &&
+        (cutoff.match(/\.(\d{1,6})/)?.[1] || "").padEnd(6, "0") ===
+        (data.as_of.match(/\.(\d{1,6})/)?.[1] || "").padEnd(6, "0");
+    };
+    if (matches(state.radarBreadth)) return state.radarBreadth;
+    try {
+      const params = new URLSearchParams({ as_of: cutoff });
+      if (checkpoint) params.set("checkpoint", checkpoint);
+      const response = await globalObject.fetch(`/api/group-structure-breadth?${params}`, fetchOptions);
+      const data = response.ok ? await response.json() : null;
+      return matches(data) ? data : null;
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      return null;
+    }
   }
 
   async function load() {
     state.controller?.abort(); const controller = new AbortController(); state.controller = controller; const requestId = ++state.requestId; const scope = { ...state.scope }; setLoading();
     try {
-      const requests = [globalObject.fetch(`/api/group-evidence?window=${encodeURIComponent(scope.window)}`, { cache: "no-store", signal: controller.signal }), loadGroups(), globalObject.fetch("/api/opportunities", { cache: "no-store", signal: controller.signal })];
-      if (scope.groupId !== "all") requests.push(globalObject.fetch(`/api/group-evidence/${encodeURIComponent(scope.groupId)}?window=${encodeURIComponent(scope.window)}`, { cache: "no-store", signal: controller.signal }));
+      const fetchOptions = { cache: "no-store", signal: controller.signal };
+      const trackerParams = new URLSearchParams({ window: scope.window });
+      if (scope.groupId === "all" && query().has("checkpoint")) trackerParams.set("checkpoint", query().get("checkpoint"));
+      const requests = [globalObject.fetch(`/api/group-evidence?${trackerParams}`, fetchOptions), loadGroups(fetchOptions)];
+      if (scope.groupId !== "all") requests.push(globalObject.fetch("/api/opportunities", fetchOptions),
+        globalObject.fetch(`/api/group-evidence/${encodeURIComponent(scope.groupId)}?window=${encodeURIComponent(scope.window)}`, fetchOptions));
       const results = await Promise.all(requests); if (requestId !== state.requestId || scope.window !== state.scope.window || scope.groupId !== state.scope.groupId) return;
-      const overviewResponse = results[0]; if (!overviewResponse.ok) throw new Error("Group data service unavailable."); state.overview = await overviewResponse.json();
-      const opportunityResponse = results[2]; if (!opportunityResponse.ok) throw new Error("Opportunity Intelligence unavailable."); state.opportunity = await opportunityResponse.json();
+      const overviewResponse = results[0]; if (!overviewResponse.ok) throw new Error("Group data service unavailable.");
+      const overview = await overviewResponse.json();
+      const [radarOpportunities, radarBreadth] = scope.groupId === "all"
+        ? await Promise.all([loadRadarOpportunities(overview, scope.window, fetchOptions),
+          loadRadarBreadth(overview, fetchOptions)]) : [null, null];
+      if (requestId !== state.requestId || controller.signal.aborted) return;
+      state.groups = results[1];
+      state.overview = { ...overview, radar_mss: radarOpportunities?.tracker || null };
+      state.radarOpportunities = radarOpportunities;
+      state.radarBreadth = radarBreadth;
+      const opportunityResponse = results[2];
+      if (opportunityResponse && !opportunityResponse.ok) throw new Error("Opportunity Intelligence unavailable.");
+      state.opportunity = opportunityResponse ? await opportunityResponse.json() : null;
       if (scope.groupId !== "all") { const detailResponse = results[3]; if (detailResponse.status === 404) { updateUrl({ group: "all" }, { replace: true }); state.detail = null; } else if (!detailResponse.ok) throw new Error("Selected group data unavailable."); else state.detail = await detailResponse.json(); } else state.detail = null;
-      state.lastSuccessful.set(`${scope.groupId}:${scope.window}`, { overview: state.overview, detail: state.detail, opportunity: state.opportunity }); render();
+      state.lastSuccessful.set(`${scope.groupId}:${scope.window}`, { groups: state.groups, overview: state.overview, detail: state.detail, opportunity: state.opportunity, radarOpportunities, radarBreadth }); render();
+      ui.restoreScroll();
       const requestedTransition = Number(new URLSearchParams(globalObject.location.search).get("transition"));
       if (Number.isInteger(requestedTransition) && requestedTransition > 0 && !$("#structuralTransitionDialog")) {
         await openTransitionReview(requestedTransition, { syncUrl: false });
       }
     } catch (error) {
-      if (error.name === "AbortError") return; const previous = state.lastSuccessful.get(`${scope.groupId}:${scope.window}`); if (previous) { state.overview = previous.overview; state.detail = previous.detail; state.opportunity = previous.opportunity; render(); $("#groupEvidenceLive").textContent = "Showing the last successfully loaded snapshot."; $("#groupEvidenceLive").classList.add("error"); } else setError(error.message || "Group data service unavailable.");
+      if (error.name === "AbortError" || requestId !== state.requestId) return;
+      const previous = state.lastSuccessful.get(`${scope.groupId}:${scope.window}`);
+      if (previous) {
+        state.groups = previous.groups;
+        state.overview = previous.overview;
+        state.detail = previous.detail;
+        state.opportunity = previous.opportunity;
+        state.radarOpportunities = previous.radarOpportunities;
+        state.radarBreadth = null;
+        render();
+        $("#groupEvidenceLive").textContent = "Showing the last successfully loaded snapshot.";
+        $("#groupEvidenceLive").classList.add("error");
+      } else setError(error.message || "Group data service unavailable.");
     }
-  }
-
-  async function loadRecentEvents() {
-    const body = $("#recentTrackedEventsBody"); const toggle = $("#recentTrackedEventsToggle"); const expanded = body.hidden; body.hidden = !expanded; toggle.setAttribute("aria-expanded", String(expanded)); toggle.textContent = expanded ? "Hide" : "Show"; if (!expanded || state.recentLoaded) return; $("#recentTrackedEventsStatus").textContent = "Loading recent tracked symbol events…";
-    try {
-      const members = state.detail?.group?.members || [...new Set(state.groups.flatMap((group) => group.members || []))]; const response = await globalObject.fetch("/api/mrz/events?limit=500", { cache: "no-store" }); if (!response.ok) throw new Error("Recent event history unavailable."); const cutoff = Date.now() - 24 * 60 * 60 * 1000; const memberSet = new Set(members); const events = ((await response.json()).events || []).filter((event) => memberSet.has(event.symbol) && new Date(event.occurred_at).getTime() > cutoff); const list = node("ul", "recent-tracked-event-list"); events.forEach((event) => { const row = node("li", ""); const copy = node("div", ""); copy.append(node("strong", "", `${event.symbol} · ${event.event_name || event.event_type}`), node("p", "", `${exactTime(event.occurred_at)} · ${event.body || "Canonical event"}`)); row.append(copy, detailLink("Open symbol", symbolUrl(event.symbol))); list.append(row); }); if (!events.length) list.append(node("li", "evidence-empty", "No tracked symbol event in the last 24H.")); $("#recentTrackedEventsList").replaceChildren(list); $("#recentTrackedEventsStatus").textContent = `${events.length} raw tracked symbol events loaded.`; state.recentLoaded = true;
-    } catch (error) { $("#recentTrackedEventsStatus").textContent = `${error.message} Group Radar remains available.`; $("#recentTrackedEventsStatus").classList.add("error"); }
   }
 
   function closeMenu() { $("#groupEvidenceManageMenu").hidden = true; $("#groupEvidenceManage").setAttribute("aria-expanded", "false"); }
@@ -1084,20 +931,71 @@
   }
 
   async function openEditor(group = null) {
-    closeMenu(); if ($("#groupEvidenceManageDialog").open) $("#groupEvidenceManageDialog").close(); state.editingGroup = group; state.editorMembers = new Set(group?.members || []); $("#groupEvidenceDialogTitle").textContent = group ? `Edit ${group.name}` : "Create Group"; $("#groupEvidenceName").value = group?.name || ""; $("#groupEvidenceDelete").hidden = !group; $("#groupEvidenceSave").textContent = group ? "Save Changes" : "Create Group"; $("#groupEvidenceFormError").hidden = true; $("#groupEvidenceSymbolSearch").value = ""; $("#groupEvidenceDialog").showModal();
+    closeMenu(); if ($("#groupEvidenceManageDialog").open) $("#groupEvidenceManageDialog").close(); state.editingGroup = group; state.editorMembers = new Set(group?.members || []); $("#groupEvidenceDialogTitle").textContent = group ? `Edit ${group.name}` : "Create Group"; $("#groupEvidenceName").value = group?.name || ""; $("#groupEvidenceDelete").hidden = !group || query().get("expand") === String(group.id); $("#groupEvidenceSave").textContent = group ? "Save Changes" : "Create Group"; $("#groupEvidenceFormError").hidden = true; $("#groupEvidenceSymbolSearch").value = ""; $("#groupEvidenceDialog").showModal();
     try { await ensureSymbols(); renderEditorMembers(); renderSymbolChoices(); } catch (error) { $("#groupEvidenceChoicesStatus").textContent = error.message; }
   }
 
+  async function groupSaveError(response) {
+    const { detail } = (await response.json().catch(() => null)) || {};
+    if (response.status === 404) return "This group no longer exists. Cancel and refresh the saved groups.";
+    if (response.status === 401) return "Your session has expired. Sign in again before retrying.";
+    if (response.status === 403) return "Your account does not have permission to save this group.";
+    if (Array.isArray(detail)) {
+      const fields = new Set(detail.map((issue) => issue.loc?.[1]));
+      if (fields.has("name")) return "Enter a valid group name of up to 80 characters.";
+      if (fields.has("members")) return "Choose between 1 and 100 valid symbols.";
+      return "The save request was rejected. Reopen Edit Group to refresh its details.";
+    }
+    if (typeof detail === "string" && detail.trim()) return detail;
+    return "The server did not confirm the save. Retry, or check the saved group before closing this draft.";
+  }
+
   async function saveGroup(event) {
-    event.preventDefault(); if (event.submitter?.value === "cancel") { $("#groupEvidenceDialog").close(); return; } const payload = { name: $("#groupEvidenceName").value.trim(), members: [...state.editorMembers] }; if (!payload.name || !payload.members.length) { $("#groupEvidenceFormError").textContent = "Add a group name and at least one member."; $("#groupEvidenceFormError").hidden = false; return; } const url = state.editingGroup ? `/api/groups/${state.editingGroup.id}` : "/api/groups"; const response = await globalObject.fetch(url, { method: state.editingGroup ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }); if (!response.ok) { const body = await response.json().catch(() => ({})); $("#groupEvidenceFormError").textContent = body.detail || "Unable to save group."; $("#groupEvidenceFormError").hidden = false; return; } const saved = await response.json(); $("#groupEvidenceDialog").close(); updateUrl({ group: saved.id }); state.recentLoaded = false; await load();
+    event.preventDefault();
+    if (event.submitter?.value === "cancel") { $("#groupEvidenceDialog").close(); return; }
+    const error = $("#groupEvidenceFormError");
+    const save = $("#groupEvidenceSave");
+    const editing = state.editingGroup;
+    const payload = { name: $("#groupEvidenceName").value.trim(), members: [...state.editorMembers] };
+    if (!payload.name || !payload.members.length) {
+      error.textContent = "Add a group name and at least one member.";
+      error.hidden = false;
+      return;
+    }
+    if (save.disabled) return;
+    save.disabled = true;
+    error.hidden = true;
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (editing?.updated_at) headers["Group-Revision"] = editing.updated_at;
+      const url = editing ? `/api/groups/${editing.id}` : "/api/groups";
+      let response;
+      try {
+        response = await globalObject.fetch(url, {
+          method: editing ? "PUT" : "POST", headers, body: JSON.stringify(payload),
+        });
+      } catch {
+        throw new Error("The connection was interrupted. Check your connection and retry the save.");
+      }
+      if (!response.ok) throw new Error(await groupSaveError(response));
+      const saved = await response.json();
+      $("#groupEvidenceDialog").close();
+      ui.saveScroll();
+      if (state.scope.groupId === "all" && !editing) {
+        updateUrl({ expand: saved.id, member_filter: null, member_sort: null }, { replace: true });
+      }
+      await load();
+    } finally {
+      save.disabled = false;
+    }
   }
 
   async function deleteGroup(group = state.editingGroup || selectedGroup()) {
-    if (!group) return; if (!globalObject.confirm(`Delete “${group.name}”? Canonical MRZ, Near Miss and event evidence will not be changed.`)) return; const response = await globalObject.fetch(`/api/groups/${group.id}`, { method: "DELETE" }); if (!response.ok) throw new Error("Unable to delete group."); if ($("#groupEvidenceDialog").open) $("#groupEvidenceDialog").close(); if ($("#groupEvidenceManageDialog").open) $("#groupEvidenceManageDialog").close(); updateUrl({ group: "all" }); state.detail = null; state.recentLoaded = false; await load();
+    if (!group) return; if (!globalObject.confirm(`Delete “${group.name}”? Canonical MRZ, Near Miss and event evidence will not be changed.`)) return; const response = await globalObject.fetch(`/api/groups/${group.id}`, { method: "DELETE" }); if (!response.ok) throw new Error("Unable to delete group."); if ($("#groupEvidenceDialog").open) $("#groupEvidenceDialog").close(); if ($("#groupEvidenceManageDialog").open) $("#groupEvidenceManageDialog").close(); updateUrl({ group: "all", ...(query().get("expand") === String(group.id) ? { expand: null, member_filter: null, member_sort: null } : {}) }); state.detail = null; await load();
   }
 
   async function duplicateGroup(group = selectedGroup()) {
-    if (!group) return; const names = new Set(state.groups.map((item) => item.name.toLowerCase())); let name = `${group.name} Copy`; let index = 2; while (names.has(name.toLowerCase())) { name = `${group.name} Copy ${index}`; index += 1; } const response = await globalObject.fetch("/api/groups", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, members: group.members }) }); if (!response.ok) throw new Error("Unable to duplicate group."); const saved = await response.json(); updateUrl({ group: saved.id }); await load();
+    if (!group) return; const names = new Set(state.groups.map((item) => item.name.toLowerCase())); let name = `${group.name} Copy`; let index = 2; while (names.has(name.toLowerCase())) { name = `${group.name} Copy ${index}`; index += 1; } const response = await globalObject.fetch("/api/groups", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, members: group.members }) }); if (!response.ok) throw new Error("Unable to duplicate group."); const saved = await response.json(); updateUrl({ group: "all", expand: saved.id, member_filter: null, member_sort: null }); state.detail = null; await load();
   }
 
   function renderManageList() {
@@ -1111,17 +1009,41 @@
   }
 
   function bindEvents() {
-    globalObject.document.querySelectorAll("[data-group-window]").forEach((button) => button.addEventListener("click", () => { updateUrl({ window: button.dataset.groupWindow }); state.structuralEvidenceDrawer = null; state.recentLoaded = false; load(); }));
-    $("#groupEvidenceSort").addEventListener("change", (event) => { state.sort = event.target.value; render(); });
-    $("#groupEvidenceNew").addEventListener("click", () => openEditor()); $("#groupEvidenceEdit").addEventListener("click", () => openEditor(selectedGroup())); $("#groupEvidenceBack").addEventListener("click", () => { updateUrl({ group: "all", symbol: null }); state.detail = null; render(); globalObject.scrollTo({ top: 0, behavior: "smooth" }); });
+    ui.segmented($(".radar-header-actions .location-window-selector"), "[data-group-window]",
+      (button) => button.dataset.groupWindow === state.scope.window, (button) => {
+        if (button.dataset.groupWindow === state.scope.window) return;
+        updateUrl({ window: button.dataset.groupWindow, drawer_group: null, drawer: null, drawer_symbol: null, drawer_route: null,
+          drawer_direction: null, flow_as_of: null, flow_transition: null, breadth_category: null, breadth_snapshot: null, breadth_snapshot_at: null });
+        ui.saveScroll();
+        load();
+      });
+    $("#groupEvidenceSort").addEventListener("change", (event) => {
+      state.sort = event.target.value;
+      updateUrl({ sort: state.sort }, { replace: true });
+      render();
+    });
+    $("#groupEvidenceNew").addEventListener("click", () => openEditor()); $("#groupEvidenceEdit").addEventListener("click", () => openEditor(selectedGroup()));
+    $("#groupEvidenceBack").addEventListener("click", () => {
+      const returnPath = ui.relativePath(query().get("radar"));
+      const radar = returnPath && new URL(returnPath, globalObject.location.origin);
+      const href = radar?.pathname === "/mrz/watchlists" && !radar.searchParams.has("symbol")
+        && ["all", null].includes(radar.searchParams.get("group"))
+        ? returnPath : ui.updatePath("/mrz/watchlists", { group: "all", window: state.scope.window, sort: state.sort });
+      ui.saveScroll();
+      globalObject.location.assign(href);
+    });
     $("#groupEvidenceManage").addEventListener("click", () => { const menu = $("#groupEvidenceManageMenu"); menu.hidden = !menu.hidden; $("#groupEvidenceManage").setAttribute("aria-expanded", String(!menu.hidden)); });
     $("#groupEvidenceManageMenu").addEventListener("click", (event) => { const action = event.target.closest("[data-manage-action]")?.dataset.manageAction; if (!action) return; if (action === "edit") openEditor(selectedGroup()); else if (action === "duplicate") duplicateGroup().catch((error) => setError(error.message)); else if (action === "delete") deleteGroup().catch((error) => setError(error.message)); else if (action === "all") openManageAll(); });
     globalObject.document.addEventListener("click", (event) => { if (!event.target.closest(".manage-menu-wrap")) closeMenu(); });
     $("#groupEvidenceForm").addEventListener("submit", (event) => saveGroup(event).catch((error) => { $("#groupEvidenceFormError").textContent = error.message; $("#groupEvidenceFormError").hidden = false; })); $("#groupEvidenceDelete").addEventListener("click", () => deleteGroup().catch((error) => setError(error.message))); $("#groupEvidenceSymbolSearch").addEventListener("input", renderSymbolChoices);
     $("#groupEvidenceDialogClose").addEventListener("click", () => $("#groupEvidenceDialog").close()); $("#groupEvidenceCancel").addEventListener("click", () => $("#groupEvidenceDialog").close());
     $("#groupEvidenceManageClose").addEventListener("click", () => $("#groupEvidenceManageDialog").close()); $("#groupEvidenceManageDone").addEventListener("click", () => $("#groupEvidenceManageDialog").close()); $("#groupEvidenceManageNew").addEventListener("click", () => openEditor());
-    $("#recentTrackedEventsToggle").addEventListener("click", () => loadRecentEvents());
-    globalObject.addEventListener("popstate", () => { state.scope = derive.parseGroupEvidenceState(globalObject.location.search); state.activityDrawerOpen = new URLSearchParams(globalObject.location.search).get("activity") === "open"; state.structuralEvidenceDrawer = null; state.recentLoaded = false; load(); });
+    globalObject.addEventListener("popstate", () => {
+      state.scope = derive.parseGroupEvidenceState(globalObject.location.search);
+      state.sort = query().get("sort") === "name" ? "name" : "recent";
+      state.activityDrawerOpen = query().get("activity") === "open";
+      load();
+    });
     const badge = $("#notificationUnreadBadge"); if (badge) new MutationObserver(syncAlertBadge).observe(badge, { childList: true, attributes: true, subtree: true }); syncAlertBadge();
   }
 
@@ -1129,6 +1051,10 @@
     if (!globalObject.document?.querySelector('[data-route-panel="watchlists"]')) return Promise.resolve();
     if (state.mounted) return Promise.resolve();
     state.mounted = true;
+    const params = query();
+    if (state.scope.groupId !== "all" && [...params.keys()].every((key) => ["group", "window", "sort"].includes(key))) {
+      updateUrl({ group: "all", expand: state.scope.groupId }, { replace: true });
+    }
     bindEvents();
     return load();
   }

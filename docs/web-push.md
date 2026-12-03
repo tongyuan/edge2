@@ -1,4 +1,14 @@
-# MRZ transition Web Push
+# EDGE notification architecture
+
+## Migration Structure Shift (MSS)
+
+MSS is an independent, default-off event type in Alert Settings. Saving MSS on records the start of the current opt-in interval. Disabling clears that boundary and stops MSS delivery and Inbox visibility. Re-enabling starts a new interval. Both existing scope options apply, with membership evaluated against saved groups.
+
+Migration `028_mss_notifications.sql` adds the preference and notification payload fields and records a release boundary. It leaves existing subscriptions and rows in place. The forward CEL publisher projects committed MSS after publication. Application and publisher recovery can resume the same projection after an interruption. Projection accepts the authoritative sealed MSS and its same-seal formed or refreshed opportunity. Its triggering observation must belong to the forward capture. Its event occurrence and source receipt must be at or after both the release and current opt-in, and at or before the seal. Applying the migration, enabling the preference, replaying history and reconciling evidence do not generate a historical Inbox backlog.
+
+The shared queue uses `mss:<stable canonical MSS ID>` for one logical record. Overlapping groups share that record. Each eligible subscription uses the existing bounded retry and delivery-attempt records. Successful attempts are not sent again by recovery. Provider acceptance and operating-system display remain separate outcomes. The notification timestamp is the canonical MSS occurrence. The payload displays the broken LH or HL price, BUY or SELL and historical IPDA when available. The Inbox and installed worker preserve exact MSS identity, instrument and checkpoint when opening Symbol Workspace.
+
+Production release depends on an approved prospective CEL publisher and evidence access in the target workspace, rehearsal of migration 028 against the target data, and rollout of the updated service worker. Existing Web Push uses the existing device subscription, permission and VAPID configuration. The isolated preview leaves external push disabled. Mocked delivery and browser worker tests do not establish physical iPhone PWA delivery.
 
 ## Scope and authority boundary
 

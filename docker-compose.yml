@@ -21,6 +21,7 @@ services:
 
   edge2-app:
     container_name: edge2-app
+    image: ${EDGE2_APP_IMAGE:-edge2-edge2-app:latest}
     build:
       context: .
       dockerfile: Dockerfile
@@ -37,6 +38,30 @@ services:
     depends_on:
       edge2-db:
         condition: service_healthy
+
+  edge2-cel-publisher:
+    image: ${EDGE2_APP_IMAGE:-edge2-edge2-app:latest}
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 45s
+    command: ["python3", "-m", "scripts.publish_cel_opportunities", "--managed"]
+    env_file:
+      - ${EDGE2_ENV_FILE:-.env}
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      DATABASE_URL: postgresql://${EDGE2_DB_USER:-edge2}:${EDGE2_DB_PASSWORD}@edge2-db:5432/${EDGE2_DB_NAME:-edge2}
+      PGCONNECT_TIMEOUT: "5"
+      PGOPTIONS: "-c statement_timeout=15000 -c lock_timeout=5000"
+    depends_on:
+      edge2-app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-m", "scripts.publish_cel_opportunities", "--health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
 
   edge2-ingress:
     image: nginx:stable-alpine

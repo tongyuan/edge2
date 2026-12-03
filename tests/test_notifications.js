@@ -106,7 +106,7 @@ async function testGrantedPermissionPath() {
     navigatorObject: {
       serviceWorker: {
         async register(url, options) {
-          assert.equal(url, "/service-worker.js?v=structural-development-20261123");
+          assert.equal(url, "/service-worker.js?v=stdev-notifications-20261203");
           assert.deepEqual(options, { scope: "/" });
           return registration;
         },
@@ -236,7 +236,7 @@ async function testServiceWorkerPushAndClick() {
     path.join(__dirname, "../app/static/service-worker.js"),
     "utf8",
   );
-  const context = { self, URL, encodeURIComponent };
+  const context = { self, URL, URLSearchParams, encodeURIComponent };
   vm.runInNewContext(source, context);
 
   assert.equal(typeof listeners.push, "function");
@@ -375,6 +375,52 @@ async function testServiceWorkerPushAndClick() {
   assert.equal(opened[2], "https://edge.example.test/");
   assert.equal(readRequests.length, 4, "unsafe push without canonical identity stays unread");
   assert.equal(context.safeNotificationPath("https://attacker.example/phish"), "/");
+
+  const pivot = "12345678-1234-1234-1234-123456789abc";
+  const checkpoint = "9abcdef0-1234-1234-1234-123456789abc:73";
+  const instrument = "456789ab-1234-1234-1234-123456789abc";
+  const params = new URLSearchParams({
+    symbol: "QACLOSED", tab: "map", event: `mss:${pivot}`,
+    event_kind: "BEARISH_MSS", checkpoint, instrument_id: instrument,
+  });
+  const destination = `/mrz/symbols?${params}`;
+  assert.equal(safeNotificationPath(destination, "https://edge.example.test"), destination);
+  assert.equal(context.safeNotificationPath(destination.replace("%3A73", "%3A0")), "/");
+  assert.equal(context.safeNotificationPath("/mrz/symbols?symbol=QACLOSED", true), "/");
+  const pushCount = shown.length;
+  await push({event_type: "MSS", destination: "/mrz/symbols?symbol=QACLOSED"});
+  assert.equal(shown.length, pushCount);
+  const mss = await push({
+    event_type: "MSS", event_id: `mss:${pivot}`, source_event_key: `mss:${pivot}`,
+    title: "QACLOSED · Bearish MSS", body: "Broken HL 117.50 · SELL · Deep Discount", destination,
+  });
+  assert.equal(mss.options.data.destination, destination);
+  assert.equal(mss.options.tag, `edge-mrz:mss:${pivot}`);
+  await click(mss);
+  const landing = new URL(opened[3]);
+  assert.equal(landing.searchParams.get("event"), `mss:${pivot}`);
+  assert.equal(landing.searchParams.get("checkpoint"), checkpoint);
+  const stdevEvent = "stdev:qa-observation";
+  const cutoff = "2026-12-03T00:15:01.123456Z";
+  const stdevPath = "/mrz/symbols?" + new URLSearchParams({
+    symbol: "QACLOSED", tab: "map", event: stdevEvent, event_kind: "STDEV_OBSERVATION",
+    as_known_at: cutoff, instrument_id: instrument,
+  });
+  const stdev = await push({event_type: "STDEV", event_id: stdevEvent,
+    source_event_key: stdevEvent, destination: stdevPath});
+  assert.equal(stdev.options.data.destination, stdevPath);
+  assert.equal(safeNotificationPath(stdevPath, "https://edge.example.test", false, true), stdevPath);
+  const countBeforeInvalidStdev = shown.length;
+  await push({event_type: "STDEV", destination: "/mrz/symbols?symbol=QACLOSED"});
+  assert.equal(shown.length, countBeforeInvalidStdev);
+  await click(stdev);
+  const stdevLanding = new URL(opened.at(-1));
+  assert.equal(stdevLanding.searchParams.get("event"), stdevEvent);
+  assert.equal(stdevLanding.searchParams.get("as_known_at"), cutoff);
+  assert.equal(landing.searchParams.get("return"), "/mrz/watchlists?inbox=open");
+  assert.equal(readRequests.length, 6);
+  assert.equal(JSON.parse(readRequests.at(-1).options.body).source_event_key, stdevEvent);
+
 }
 
 async function main() {

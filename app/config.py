@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 from dataclasses import dataclass
@@ -64,6 +65,17 @@ class Settings:
     web_push_vapid_public_key: str | None = None
     web_push_vapid_private_key: str | None = None
     web_push_vapid_subject: str | None = None
+    cel_replay_enabled: bool = False
+    cel_publisher_enabled: bool = False
+    operator_password: str | None = None
+
+    @property
+    def production_cel_reads(self) -> bool:
+        return (
+            self.app_env == "production" and self.cel_replay_enabled
+            and bool(self.operator_password and self.require_webhook_secret and self.webhook_secret)
+            and not hmac.compare_digest(self.operator_password.encode(), self.webhook_secret.encode())
+        )
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -87,7 +99,7 @@ class Settings:
             )
         if vapid_subject and not vapid_subject.startswith(("mailto:", "https://")):
             raise ValueError("WEB_PUSH_VAPID_SUBJECT must use mailto: or https://")
-        return cls(
+        settings = cls(
             app_env=app_env,
             database_url=database_url,
             webhook_secret=secret,
@@ -98,4 +110,13 @@ class Settings:
             web_push_vapid_public_key=vapid_public_key,
             web_push_vapid_private_key=vapid_private_key,
             web_push_vapid_subject=vapid_subject,
+            cel_replay_enabled=env_bool("EDGE2_CEL_REPLAY_ENABLED", False),
+            cel_publisher_enabled=env_bool("EDGE2_CEL_PUBLISHER_ENABLED", False),
+            operator_password=os.getenv("EDGE2_OPERATOR_PASSWORD", "").strip() or None,
         )
+        if app_env == "production":
+            if settings.cel_replay_enabled and not settings.production_cel_reads:
+                raise ValueError("Production CEL requires webhook authentication and a separate EDGE2_OPERATOR_PASSWORD")
+            if settings.cel_publisher_enabled and not settings.production_cel_reads:
+                raise ValueError("Production CEL publisher requires configured production CEL reads")
+        return settings

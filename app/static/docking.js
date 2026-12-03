@@ -68,6 +68,8 @@
     if (feature === "inbox") return "/dock/inbox";
     if (feature === "migration-path") {
       const params = new URLSearchParams({ symbol: String(context.symbol || "").toUpperCase(), focus: "migration-path", chart_only: "1" });
+      if (context.checkpoint) params.set("checkpoint", context.checkpoint);
+      else if (context.asKnownAt) params.set("as_known_at", context.asKnownAt);
       if (context.returnUrl) params.set("return", context.returnUrl);
       if (Number.isFinite(Number(context.windowStart))) params.set("migration_start", String(Math.max(0, Math.round(Number(context.windowStart)))));
       if (Number.isFinite(Number(context.windowSize)) && Number(context.windowSize) > 0) params.set("migration_size", String(Math.round(Number(context.windowSize))));
@@ -78,6 +80,8 @@
     const symbol = String(context.symbol || "").trim().toUpperCase();
     if (!symbol) throw new Error("A symbol is required to dock the Opportunity Map.");
     const query = new URLSearchParams();
+    if (context.checkpoint) query.set("checkpoint", context.checkpoint);
+    else if (context.asKnownAt) query.set("as_known_at", context.asKnownAt);
     const rangeDays = Number(context.rangeDays);
     if ([0, 30, 90].includes(rangeDays)) query.set("range", String(rangeDays));
     const viewStart = Number(context.viewStart);
@@ -87,6 +91,9 @@
       query.set("view_end", String(Math.round(viewEnd)));
     }
     if (context.selectedEventId) query.set("event", String(context.selectedEventId));
+    if (context.stdev?.enabled) query.set("stdev", "1");
+    if (context.stdev?.timeframe) query.set("stdev_timeframe", context.stdev.timeframe);
+    if (context.stdev?.depth) query.set("stdev_depth", context.stdev.depth);
     if (context.returnUrl && String(context.returnUrl).startsWith("/")) query.set("return", context.returnUrl);
     return `/dock/opportunity-map/${encodeURIComponent(symbol)}${query.size ? `?${query}` : ""}`;
   }

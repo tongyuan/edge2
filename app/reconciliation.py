@@ -6,9 +6,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
+from uuid import uuid4
 
 from psycopg2.extras import RealDictCursor
 
+from app.cel_capture import capture_revision, open_capture, writer_epoch
 from app.db import connect, transaction
 from app.domain import ActiveMRZ, MRZEventType, MRZTransition, Observation, ReplayResult
 from app.repository import (
@@ -75,6 +77,7 @@ class DerivedStateReconciler:
     ) -> dict[str, Any]:
         with transaction(self.database_url) as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                epoch = writer_epoch(cursor)
                 symbol_names = self._symbol_names(cursor, symbols)
                 for symbol in symbol_names:
                     cursor.execute(
@@ -92,6 +95,7 @@ class DerivedStateReconciler:
                     )
 
                 applied_symbols: list[str] = []
+                capture = None
                 for report in reports:
                     if report["result"] == RESULT_NO_CHANGE:
                         continue
@@ -102,6 +106,12 @@ class DerivedStateReconciler:
                     )
                     try:
                         self.repository._replace_derived_state(cursor, replay)
+                        if epoch and writer_epoch(cursor, symbol):
+                            if capture is None:
+                                capture = open_capture(cursor, epoch, "reconcile", f"reconcile:{uuid4()}")
+                            cursor.execute("SELECT * FROM operator_mrz_promotions WHERE symbol = %s", (symbol,))
+                            capture_revision(cursor, capture, report["symbol"], snapshot.observations, replay,
+                                             cursor.fetchone())
                     except Exception as exc:
                         raise ReconciliationError(
                             f"Failed to persist derived state for {snapshot.symbol}: {exc}"

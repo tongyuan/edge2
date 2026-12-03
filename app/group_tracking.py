@@ -11,6 +11,10 @@ class SavedGroupNameConflict(ValueError):
     """Raised when a saved group name is already in use."""
 
 
+class SavedGroupRevisionConflict(ValueError):
+    """Raised when the saved group changed while it was being edited."""
+
+
 class SavedGroupInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 

@@ -22,7 +22,7 @@ class TradeDeskEntryRuleTests(unittest.TestCase):
         self.assertLess(long_top, short_bottom)
         self.assertEqual(long_top - long_bottom, short_top - short_bottom)
 
-    def test_array_ote_and_third_intersection_freezes_the_eligible_zone(self) -> None:
+    def test_source_and_range_third_intersection_freezes_the_eligible_zone(self) -> None:
         self.assertEqual(
             intersect_entry_zone(
                 direction="LONG",
@@ -30,9 +30,6 @@ class TradeDeskEntryRuleTests(unittest.TestCase):
                 range_high=Decimal("1494.52"),
                 source_bottom=Decimal("1408.00"),
                 source_top=Decimal("1416.20"),
-                ote_required=True,
-                ote_bottom=Decimal("1408.33"),
-                ote_top=Decimal("1416.78"),
             ),
             (Decimal("1409.42"), Decimal("1416.20")),
         )
@@ -45,9 +42,6 @@ class TradeDeskEntryRuleTests(unittest.TestCase):
                 range_high=Decimal("1494.52"),
                 source_bottom=Decimal("1440"),
                 source_top=Decimal("1445"),
-                ote_required=True,
-                ote_bottom=Decimal("1408.33"),
-                ote_top=Decimal("1416.78"),
             )
         )
 

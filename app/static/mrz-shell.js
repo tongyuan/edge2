@@ -7,7 +7,7 @@
       section: "TRADING",
       routes: [
         { name: "watchlists", label: "Group Radar", href: "/mrz/watchlists?group=all&window=24H", badgeId: "navAttentionCount" },
-        { name: "symbols", label: "Symbols", href: "/mrz/symbols" },
+        { name: "symbols", label: "Symbol Workspace", href: "/mrz/symbols" },
         { name: "alert-settings", label: "Alert Settings", href: "/mrz/alert-settings" },
       ],
     },

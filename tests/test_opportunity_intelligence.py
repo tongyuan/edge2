@@ -186,7 +186,7 @@ class OpportunityIntelligenceTests(unittest.TestCase):
         self.assertEqual(len(detail["observations"]), 14)
         self.assertEqual(detail["pressure_retirement"]["status"], "retired")
         self.assertEqual(detail["persisted_current_pressure_events"], [])
-        self.assertEqual(detail["ote"]["status"], "not_connected")
+        self.assertNotIn("ote", detail)
 
     def test_replay_does_not_back_project_future_mrz(self) -> None:
         inputs = nbis_inputs()

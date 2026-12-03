@@ -263,7 +263,7 @@ class TradeDeskLifecyclePayload(BaseModel):
     target_side: Literal["BSL", "SSL"]
     grade: str | None = Field(max_length=32)
     rr_qualified_at: int | None = Field(default=None, gt=0)
-    rr_source: Literal["SB", "BISI", "SIBI", "VI", "IFVG", "BREAKER", "OTE"] | None = None
+    rr_source: Literal["SB", "BISI", "SIBI", "VI", "IFVG", "BREAKER"] | None = None
     rr_reference_price: Decimal | None = None
     setup_rr: Decimal | None = None
     event_price: Decimal
@@ -276,13 +276,9 @@ class TradeDeskLifecyclePayload(BaseModel):
     confirmation_method: Literal["CE_RECLAIM", "PROXIMAL_RECLAIM"] | None = None
     entry_zone_top: Decimal | None = None
     entry_zone_bottom: Decimal | None = None
-    ote_top: Decimal | None = None
-    ote_bottom: Decimal | None = None
-    ote_confirmed_at: int | None = Field(default=None, gt=0)
     range_low: Decimal | None = None
     range_high: Decimal | None = None
     range_third: Literal["BOTTOM", "TOP"] | None = None
-    ote_required: bool | None = None
     minimum_grade: Literal["Off", "A", "A+"] | None = None
     grade_at_touch: Literal["A", "A+"] | None = None
     grade_at_confirmation: Literal["A", "A+"] | None = None
@@ -419,8 +415,6 @@ class TradeDeskLifecyclePayload(BaseModel):
         "setup_rr",
         "entry_zone_top",
         "entry_zone_bottom",
-        "ote_top",
-        "ote_bottom",
         "range_low",
         "range_high",
         "entry_price",
@@ -446,6 +440,18 @@ class TradeDeskLifecyclePayload(BaseModel):
             raise ValueError("numeric values must be finite")
         return value
 
+    @model_validator(mode="before")
+    @classmethod
+    def discard_retired_transport_fields(cls, payload):
+        """Admit legacy TradeDesk deliveries without reviving retired evidence."""
+        if not isinstance(payload, dict):
+            return payload
+        cleaned = {key: value for key, value in payload.items()
+                   if key not in {"ote_top", "ote_bottom", "ote_confirmed_at", "ote_required"}}
+        if cleaned.get("rr_source") == "OTE":
+            cleaned["rr_source"] = None
+        return cleaned
+
     @model_validator(mode="after")
     def validate_entry_contract(self) -> "TradeDeskLifecyclePayload":
         entry_fields = (
@@ -455,13 +461,9 @@ class TradeDeskLifecyclePayload(BaseModel):
             "confirmation_method",
             "entry_zone_top",
             "entry_zone_bottom",
-            "ote_top",
-            "ote_bottom",
-            "ote_confirmed_at",
             "range_low",
             "range_high",
             "range_third",
-            "ote_required",
             "minimum_grade",
             "grade_at_touch",
             "grade_at_confirmation",
@@ -498,28 +500,12 @@ class TradeDeskLifecyclePayload(BaseModel):
         if missing:
             raise ValueError(f"entry event is missing required fields: {', '.join(missing)}")
 
-        if self.ote_required is not False and (
-            self.ote_top is None
-            or self.ote_bottom is None
-            or self.ote_confirmed_at is None
-        ):
-            raise ValueError(
-                "OTE-required entry events require OTE bounds and confirmation time"
-            )
-
         if self.entry_id != f"{self.setup_id}-E{self.entry_attempt}":
             raise ValueError("entry_id must be {setup_id}-E{entry_attempt}")
         if self.entry_zone_top <= self.entry_zone_bottom:
             raise ValueError("entry_zone_top must be greater than entry_zone_bottom")
-        if self.ote_top is not None and self.ote_bottom is not None and self.ote_top <= self.ote_bottom:
-            raise ValueError("ote_top must be greater than ote_bottom")
         if self.range_high <= self.range_low:
             raise ValueError("range_high must be greater than range_low")
-        if (
-            self.ote_confirmed_at is not None
-            and self.entry_touched_at < self.ote_confirmed_at
-        ):
-            raise ValueError("entry touch cannot predate OTE confirmation")
         if self.entry_touched_at > self.event_at:
             raise ValueError("entry touch cannot be later than its event")
         if self.entry_touched_at <= self.mss_at:
@@ -553,11 +539,6 @@ class TradeDeskLifecyclePayload(BaseModel):
             or self.entry_zone_top > self.range_high + tolerance
         ):
             raise ValueError("SHORT entry zone must be inside the top third")
-        if self.ote_required is not False and (
-            self.entry_zone_bottom < self.ote_bottom - tolerance
-            or self.entry_zone_top > self.ote_top + tolerance
-        ):
-            raise ValueError("entry zone must be inside the confirmed OTE band")
 
         confirmed_event = self.event_type in {
             "ENTRY_CONFIRMED",

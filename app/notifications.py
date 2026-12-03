@@ -7,14 +7,16 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
+from uuid import UUID
 
-from psycopg2.extras import RealDictCursor
+from psycopg2.extras import Json, RealDictCursor
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pywebpush import WebPushException, webpush
 
 from app.config import Settings
 from app.db import connect, transaction
+from app.stdev_tracker import resolve_timeframes
 
 
 LOGGER = logging.getLogger("edge2.notifications")
@@ -39,6 +41,32 @@ def build_push_destination(
     if not PUSH_SYMBOL_PATTERN.fullmatch(symbol):
         return "/"
     encoded_symbol = quote(symbol, safe="")
+    if event_type == "STDEV":
+        context = event_context or {}
+        detail = context["stdev_context"]
+        params = {
+            "symbol": symbol, "tab": "map", "event": context["source_event_key"],
+            "event_kind": "STDEV_OBSERVATION", "as_known_at": detail["known_at"],
+        }
+        if detail["instrument_id"]:
+            params["instrument_id"] = detail["instrument_id"]
+        return "/mrz/symbols?" + urlencode(params)
+    if event_type == "MSS":
+        context = event_context or {}
+        try:
+            kind = {"BUY": "BULLISH_MSS", "SELL": "BEARISH_MSS"}[context["mss_opportunity"]]
+            event = f"mss:{UUID(str(context['mss_id']))}"
+            instrument = str(UUID(str(context["mss_instrument_id"])))
+            epoch = UUID(str(context["mss_epoch_id"]))
+            publication = int(context["mss_publication_no"])
+        except (KeyError, ValueError, TypeError):
+            return "/"
+        if publication < 1:
+            return "/"
+        return "/mrz/symbols?" + urlencode({
+            "symbol": symbol, "tab": "map", "event": event, "event_kind": kind,
+            "checkpoint": f"{epoch}:{publication}", "instrument_id": instrument,
+        })
     if event_type == "STRUCTURAL_TRANSITION":
         transition_id = (event_context or {}).get("structural_transition_id")
         try:
@@ -132,6 +160,11 @@ class NotificationPreferencesPayload(BaseModel):
     near_miss_enabled: bool
     structural_transition_enabled: bool = True
     structural_development_enabled: bool = False
+    mss_enabled: bool | None = None
+    stdev_enabled: bool | None = None
+    stdev_route: Literal["all", "BTD", "STR"] | None = None
+    stdev_timeframe: Literal["any", "D", "W", "both"] | None = None
+    stdev_depth: int | None = Field(default=None, ge=1, le=4)
 
 
 class NotificationRepository:
@@ -214,6 +247,9 @@ class NotificationRepository:
                            preferences.structural_transition_enabled,
                            preferences.structural_development_enabled,
                            preferences.structural_development_enabled_at,
+                           preferences.mss_enabled,
+                           preferences.stdev_enabled, preferences.stdev_route,
+                           preferences.stdev_timeframe, preferences.stdev_depth,
                            preferences.updated_at,
                            COALESCE(release.available, FALSE)
                                AS structural_development_available,
@@ -237,6 +273,8 @@ class NotificationRepository:
                         "near_miss_enabled": True,
                         "structural_transition_enabled": True,
                         "structural_development_enabled": False,
+                        "mss_enabled": False,
+                        "stdev_enabled": False, "stdev_route": "all", "stdev_timeframe": "W", "stdev_depth": 2,
                         "structural_development_enabled_at": None,
                         "structural_development_available": False,
                         "structural_development_detector_version": None,
@@ -248,6 +286,8 @@ class NotificationRepository:
                     "activation_enabled": bool(row["activation_enabled"]),
                     "migration_enabled": bool(row["migration_enabled"]),
                     "pressure_enabled": False,
+                    "mss_enabled": bool(row["mss_enabled"]),
+                    **{key: row[key] for key in ("stdev_enabled", "stdev_route", "stdev_timeframe", "stdev_depth")},
                     "near_miss_enabled": bool(row["near_miss_enabled"]),
                     "structural_transition_enabled": bool(
                         row["structural_transition_enabled"]
@@ -304,10 +344,19 @@ class NotificationRepository:
                         migration_enabled, pressure_enabled, near_miss_enabled,
                         structural_transition_enabled,
                         structural_development_enabled,
-                        structural_development_enabled_at
+                        structural_development_enabled_at, mss_enabled, mss_enabled_at,
+                        stdev_enabled, stdev_enabled_at, stdev_route, stdev_timeframe, stdev_depth
                     ) VALUES (
-                        TRUE, %s, %s, %s, %s, %s, %s, %s,
-                        CASE WHEN %s THEN clock_timestamp() ELSE NULL END
+                        TRUE, %(alert_scope)s, %(activation_enabled)s, %(migration_enabled)s,
+                        FALSE, %(near_miss_enabled)s, %(structural_transition_enabled)s,
+                        %(structural_development_enabled)s,
+                        CASE WHEN %(structural_development_enabled)s THEN clock_timestamp() END,
+                        COALESCE(%(mss)s, FALSE),
+                        CASE WHEN %(mss)s THEN clock_timestamp() END,
+                        COALESCE(%(stdev_enabled)s, FALSE),
+                        CASE WHEN %(stdev_enabled)s THEN clock_timestamp() END,
+                        COALESCE(%(stdev_route)s, 'all'), COALESCE(%(stdev_timeframe)s, 'W'),
+                        COALESCE(%(stdev_depth)s, 2)
                     )
                     ON CONFLICT (singleton) DO UPDATE SET
                         alert_scope = EXCLUDED.alert_scope,
@@ -323,18 +372,30 @@ class NotificationRepository:
                                 THEN clock_timestamp()
                             ELSE notification_preferences.structural_development_enabled_at
                         END,
+                        mss_enabled = COALESCE(%(mss)s, notification_preferences.mss_enabled),
+                        mss_enabled_at = CASE
+                            WHEN %(mss)s IS NULL THEN notification_preferences.mss_enabled_at
+                            WHEN NOT %(mss)s THEN NULL
+                            ELSE COALESCE(notification_preferences.mss_enabled_at, EXCLUDED.mss_enabled_at)
+                        END,
+                        stdev_enabled = COALESCE(%(stdev_enabled)s, notification_preferences.stdev_enabled),
+                        stdev_enabled_at = CASE
+                            WHEN %(stdev_enabled)s IS NULL THEN notification_preferences.stdev_enabled_at
+                            WHEN NOT %(stdev_enabled)s THEN NULL
+                            ELSE COALESCE(notification_preferences.stdev_enabled_at, EXCLUDED.stdev_enabled_at)
+                        END,
+                        stdev_route = COALESCE(%(stdev_route)s, notification_preferences.stdev_route),
+                        stdev_timeframe = COALESCE(%(stdev_timeframe)s, notification_preferences.stdev_timeframe),
+                        stdev_depth = COALESCE(%(stdev_depth)s, notification_preferences.stdev_depth),
+                        stdev_policy_at = CASE WHEN
+                            notification_preferences.alert_scope <> EXCLUDED.alert_scope OR
+                            %(stdev_route)s <> notification_preferences.stdev_route OR
+                            %(stdev_timeframe)s <> notification_preferences.stdev_timeframe OR
+                            %(stdev_depth)s <> notification_preferences.stdev_depth
+                            THEN clock_timestamp() ELSE notification_preferences.stdev_policy_at END,
                         updated_at = clock_timestamp()
                     """,
-                    (
-                        preferences.alert_scope,
-                        preferences.activation_enabled,
-                        preferences.migration_enabled,
-                        False,
-                        preferences.near_miss_enabled,
-                        preferences.structural_transition_enabled,
-                        preferences.structural_development_enabled,
-                        preferences.structural_development_enabled,
-                    ),
+                    {**preferences.model_dump(), "mss": preferences.mss_enabled},
                 )
         return self.notification_preferences()
 
@@ -638,6 +699,10 @@ class NotificationRepository:
             LEFT JOIN web_push_notification_cutovers c
                 ON c.event_type = e.event_type
             WHERE e.event_type IN ('MRZ_ACTIVATED', 'MRZ_MIGRATED')
+              AND NOT EXISTS (
+                  SELECT 1 FROM cat_historical_recovery_audit recovery
+                  WHERE e.symbol = 'CAT' AND e.event_key = ANY(recovery.excluded_mrz_event_keys)
+              )
               AND (
                   e.event_type = 'MRZ_ACTIVATED'
                   OR o.received_at >= c.enabled_at
@@ -739,6 +804,109 @@ class NotificationRepository:
                 notification_ids.extend(int(row[0]) for row in cursor.fetchall())
                 return notification_ids
 
+    def queue_live_stdev(self, cursor, observation, receipt, receipts, ingress_at) -> None:
+        """Freeze live eligibility with the receipt, before the normal outbox sweep."""
+        cursor.execute(
+            """SELECT p.stdev_route, p.stdev_timeframe, p.stdev_depth, i.instrument_id
+               FROM notification_preferences p
+               JOIN web_push_notification_cutovers cut ON cut.event_type = 'STDEV'
+               LEFT JOIN cel_instrument i ON i.symbol = %(symbol)s
+               WHERE p.singleton AND p.stdev_enabled
+                 AND %(observed_at)s >= GREATEST(cut.enabled_at, p.stdev_enabled_at, p.stdev_policy_at)
+                 AND %(observed_at)s <= %(ingress_at)s
+                 AND %(ingress_at)s <= %(received_at)s AND %(received_at)s <= %(first_known_at)s
+                 AND p.stdev_route IN ('all', %(route)s)
+                 AND (p.alert_scope = 'ALL_SYMBOLS' OR EXISTS (
+                     SELECT 1 FROM saved_symbol_groups g WHERE %(symbol)s = ANY(g.member_symbols)
+                 ))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM observations older_receipt
+                     WHERE older_receipt.symbol = %(symbol)s AND older_receipt.id < %(id)s
+                       AND older_receipt.observed_at > %(observed_at)s
+                 )
+               FOR SHARE OF p""",
+            {**observation, "ingress_at": ingress_at, "first_known_at": receipt["first_known_at"]},
+        )
+        prefs = cursor.fetchone()
+        if not prefs:
+            return
+
+        route = observation["route"]
+        tags = resolve_timeframes(receipts, route, observation["observation_price"])
+        timeframe, depth = prefs["stdev_timeframe"], prefs["stdev_depth"]
+        depths = {tf for tf, tag in tags.items() if tag["depth"] >= depth}
+        matches = depths if timeframe in {"any", "both"} else depths & {timeframe}
+        if not matches or (timeframe == "both" and len(matches) != 2):
+            return
+        event_id = observation["event_id"]
+        context = {
+            "known_at": iso(max(row["first_known_at"] for row in receipts)),
+            "instrument_id": str(prefs["instrument_id"]) if prefs["instrument_id"] else None,
+            "price": display_decimal(observation["observation_price"]),
+            "timeframes": {tf: {"z": tag.get("supplied_z"), "status": tag["status"], "matches": tf in matches}
+                           for tf, tag in tags.items()},
+        }
+        cursor.execute(
+            """INSERT INTO web_push_notifications
+                  (source_event_key, source_trigger_event_id, event_type, symbol, route_owner,
+                   activated_at, occurred_at, stdev_receipt_id, stdev_context)
+               VALUES (%s,%s,'STDEV',%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (source_event_key) DO NOTHING""",
+            (f"stdev:{event_id}", event_id, observation["symbol"], route,
+             observation["observed_at"], observation["observed_at"], receipt["id"], Json(context)),
+        )
+
+    def reconcile_mss_notifications(self) -> list[int]:
+        """Project committed, prospectively opted-in MSS into the shared queue."""
+        with transaction(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO web_push_notifications (
+                        source_event_key, source_trigger_event_id, event_type, symbol,
+                        structural_location, activated_at, occurred_at, created_at,
+                        mss_id, mss_instrument_id, mss_epoch_id, mss_publication_no,
+                        mss_opportunity, mss_broken_pivot_price
+                    )
+                    SELECT 'mss:' || shift.pivot_id, observation.event_id, 'MSS', instrument.symbol,
+                           shift.ipda_location, shift.occurred_at, shift.occurred_at, seal.recorded_at,
+                           shift.pivot_id, opportunity.instrument_id, shift.epoch_id, shift.publication_no,
+                           shift.direction, pivot.midpoint
+                    FROM notification_preferences AS prefs
+                    JOIN web_push_notification_cutovers AS release ON release.event_type = 'MSS'
+                    JOIN cel_mss AS shift
+                      ON shift.occurred_at >= GREATEST(release.enabled_at, prefs.mss_enabled_at)
+                    JOIN cel_publication AS seal USING (epoch_id, publication_no)
+                    JOIN cel_capture AS capture USING (epoch_id, capture_id)
+                    JOIN cel_pivot_consumption AS consumed ON consumed.pivot_id = shift.pivot_id
+                    JOIN cel_pivot_version AS pivot ON pivot.version_id = consumed.pivot_version_id
+                    JOIN cel_opportunity_state AS opportunity
+                      ON opportunity.epoch_id = shift.epoch_id
+                         AND opportunity.publication_no = shift.publication_no
+                         AND opportunity.reference_id = shift.pivot_id
+                         AND opportunity.action IN ('formed', 'refreshed')
+                         AND opportunity.migration_version_id = consumed.trigger_migration_version_id
+                    JOIN cel_instrument AS instrument ON instrument.instrument_id = opportunity.instrument_id
+                    JOIN cel_support AS support
+                      ON support.version_id = consumed.trigger_migration_version_id AND support.role = 'trigger'
+                    JOIN cel_version AS source ON source.version_id = support.support_version_id
+                    JOIN observations AS observation ON observation.event_id = source.observation_event_id
+                    WHERE prefs.singleton AND prefs.mss_enabled
+                      AND capture.origin = 'forward'
+                      AND capture.operation_key = 'observation:' || observation.event_id
+                      AND observation.received_at >= GREATEST(release.enabled_at, prefs.mss_enabled_at)
+                      AND shift.occurred_at <= seal.recorded_at
+                      AND observation.received_at <= seal.recorded_at
+                      AND NOT EXISTS (
+                          SELECT 1 FROM web_push_notifications AS queued
+                          WHERE queued.source_event_key = 'mss:' || shift.pivot_id
+                      )
+                    ON CONFLICT (source_event_key) DO NOTHING
+                    RETURNING id
+                    """
+                )
+                return [int(row[0]) for row in cursor.fetchall()]
+
     def latest_notification_id(self) -> int:
         connection = connect(self.database_url)
         try:
@@ -750,7 +918,7 @@ class NotificationRepository:
                     WHERE deliverable = TRUE
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                     """
                 )
@@ -770,7 +938,7 @@ class NotificationRepository:
                     WHERE n.deliverable = TRUE
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                       AND n.id > %s
                       AND (
@@ -779,6 +947,8 @@ class NotificationRepository:
                           OR (n.event_type = 'MRZ_NEAR_MISS' AND p.near_miss_enabled)
                           OR (n.event_type = 'STRUCTURAL_DEVELOPMENT'
                               AND p.structural_development_enabled)
+                          OR (n.event_type = 'MSS' AND p.mss_enabled)
+                          OR (n.event_type = 'STDEV' AND p.stdev_enabled)
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -786,6 +956,14 @@ class NotificationRepository:
                               p.structural_development_enabled_at IS NOT NULL
                               AND n.created_at >= p.structural_development_enabled_at
                           )
+                      )
+                      AND (
+                          n.event_type <> 'MSS'
+                          OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
+                      )
+                      AND (
+                          n.event_type <> 'STDEV'
+                          OR (p.stdev_enabled AND n.created_at >= p.stdev_enabled_at)
                       )
                       AND (
                           p.alert_scope = 'ALL_SYMBOLS'
@@ -924,7 +1102,7 @@ class NotificationRepository:
                       AND n.dismissed_at IS NULL
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -933,6 +1111,14 @@ class NotificationRepository:
                               AND p.structural_development_enabled_at IS NOT NULL
                               AND n.created_at >= p.structural_development_enabled_at
                           )
+                      )
+                      AND (
+                          n.event_type <> 'MSS'
+                          OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
+                      )
+                      AND (
+                          n.event_type <> 'STDEV'
+                          OR (p.stdev_enabled AND n.created_at >= p.stdev_enabled_at)
                       )
                       AND (
                           p.alert_scope = 'ALL_SYMBOLS'
@@ -959,7 +1145,7 @@ class NotificationRepository:
                       AND n.dismissed_at IS NULL
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -968,6 +1154,14 @@ class NotificationRepository:
                               AND p.structural_development_enabled_at IS NOT NULL
                               AND n.created_at >= p.structural_development_enabled_at
                           )
+                      )
+                      AND (
+                          n.event_type <> 'MSS'
+                          OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
+                      )
+                      AND (
+                          n.event_type <> 'STDEV'
+                          OR (p.stdev_enabled AND n.created_at >= p.stdev_enabled_at)
                       )
                       AND (
                           p.alert_scope = 'ALL_SYMBOLS'
@@ -1006,7 +1200,7 @@ class NotificationRepository:
                       AND deliverable = TRUE
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                     RETURNING id
                     """,
@@ -1025,7 +1219,7 @@ class NotificationRepository:
                       AND deliverable = TRUE
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                     RETURNING id
                     """,
@@ -1046,7 +1240,7 @@ class NotificationRepository:
                       AND n.dismissed_at IS NULL
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -1055,6 +1249,14 @@ class NotificationRepository:
                               AND p.structural_development_enabled_at IS NOT NULL
                               AND n.created_at >= p.structural_development_enabled_at
                           )
+                      )
+                      AND (
+                          n.event_type <> 'MSS'
+                          OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
+                      )
+                      AND (
+                          n.event_type <> 'STDEV'
+                          OR (p.stdev_enabled AND n.created_at >= p.stdev_enabled_at)
                       )
                       AND (
                           p.alert_scope = 'ALL_SYMBOLS'
@@ -1080,7 +1282,7 @@ class NotificationRepository:
                       AND dismissed_at IS NULL
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                     RETURNING id
                     """
@@ -1090,6 +1292,9 @@ class NotificationRepository:
     def pending_deliveries(
         self,
         notification_ids: Sequence[int] | None = None,
+        *,
+        event_type: str | None = None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
         parameters: list[Any] = []
         notification_filter = ""
@@ -1098,6 +1303,11 @@ class NotificationRepository:
                 return []
             notification_filter = " AND n.id = ANY(%s)"
             parameters.append(list(notification_ids))
+        if event_type is not None:
+            notification_filter += " AND n.event_type = %s"
+            parameters.append(event_type)
+        if limit is not None:
+            parameters.append(limit)
 
         connection = connect(self.database_url)
         try:
@@ -1132,7 +1342,7 @@ class NotificationRepository:
                     WHERE n.deliverable = TRUE
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
                       )
                       AND (
                           (n.event_type = 'MRZ_ACTIVATED' AND p.activation_enabled)
@@ -1140,6 +1350,8 @@ class NotificationRepository:
                           OR (n.event_type = 'MRZ_NEAR_MISS' AND p.near_miss_enabled)
                           OR (n.event_type = 'STRUCTURAL_DEVELOPMENT'
                               AND p.structural_development_enabled)
+                          OR (n.event_type = 'MSS' AND p.mss_enabled)
+                          OR (n.event_type = 'STDEV' AND p.stdev_enabled)
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -1147,6 +1359,14 @@ class NotificationRepository:
                               p.structural_development_enabled_at IS NOT NULL
                               AND n.created_at >= p.structural_development_enabled_at
                           )
+                      )
+                      AND (
+                          n.event_type <> 'MSS'
+                          OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
+                      )
+                      AND (
+                          n.event_type <> 'STDEV'
+                          OR (p.stdev_enabled AND n.created_at >= p.stdev_enabled_at)
                       )
                       AND (
                           p.alert_scope = 'ALL_SYMBOLS'
@@ -1167,6 +1387,7 @@ class NotificationRepository:
                       )
                       {notification_filter}
                     ORDER BY n.id ASC, s.id ASC
+                    {"LIMIT %s" if limit is not None else ""}
                     """,
                     parameters,
                 )
@@ -1214,7 +1435,21 @@ class NotificationRepository:
                           WHERE n.id = %s
                             AND n.event_type IN (
                                 'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                                'STRUCTURAL_DEVELOPMENT'
+                                'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                            )
+                            AND (
+                                n.event_type NOT IN ('MSS', 'STDEV') OR EXISTS (
+                                    SELECT 1 FROM notification_preferences p
+                                    JOIN web_push_subscriptions s ON s.id = %s
+                                    WHERE p.singleton AND CASE WHEN n.event_type = 'MSS'
+                                        THEN p.mss_enabled AND n.created_at >= p.mss_enabled_at
+                                        ELSE p.stdev_enabled AND n.created_at >= p.stdev_enabled_at END
+                                      AND (p.alert_scope = 'ALL_SYMBOLS' OR EXISTS (
+                                          SELECT 1 FROM saved_symbol_groups g
+                                          WHERE n.symbol = ANY(g.member_symbols)
+                                      ))
+                                      AND s.enabled AND s.enabled_at <= n.created_at
+                                )
                             )
                       )
                     ON CONFLICT (
@@ -1229,6 +1464,7 @@ class NotificationRepository:
                         subscription_id,
                         MAX_DELIVERY_ATTEMPTS,
                         notification_id,
+                        subscription_id,
                     ),
                 )
                 row = cursor.fetchone()
@@ -1324,16 +1560,18 @@ class NotificationService:
 
     def recover(self) -> None:
         self.repository.reconcile_notifiable_events()
+        self.repository.reconcile_mss_notifications()
         self.dispatch_pending()
 
     def reconcile_pressure(self, trigger_event_id: str | None = None) -> None:
         """Deprecated compatibility no-op; Pressure generation is retired."""
         return None
 
-    def dispatch_pending(self, notification_ids: Sequence[int] | None = None) -> None:
+    def dispatch_pending(self, notification_ids: Sequence[int] | None = None, *,
+                         event_type: str | None = None, limit: int | None = None) -> None:
         if not self.web_push_configured:
             return
-        for delivery in self.repository.pending_deliveries(notification_ids):
+        for delivery in self.repository.pending_deliveries(notification_ids, event_type=event_type, limit=limit):
             notification_id = int(delivery["id"])
             subscription_id = int(delivery["subscription_id"])
             attempt_id = self.repository.claim_delivery(notification_id, subscription_id)
@@ -1506,7 +1744,64 @@ def current_pressure_history_item(row: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def mss_notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    symbol = str(row["symbol"])
+    direction = str(row["mss_opportunity"])
+    bullish = direction == "BUY"
+    name = "Bullish MSS" if bullish else "Bearish MSS"
+    broken = "LH" if bullish else "HL"
+    price = display_decimal(row["mss_broken_pivot_price"])
+    whole, _, fraction = price.partition(".")
+    price = f"{whole}.{fraction.ljust(2, '0')}"
+    raw_location = row.get("structural_location")
+    location = (raw_location or "").replace("_", " ").title().replace("Eqm", "EQM").replace("Ipda", "IPDA")
+    body = f"Broken {broken} {price} · {direction}"
+    if location:
+        body += f" · {location}"
+    destination = build_push_destination("MSS", symbol, row)
+    return {
+        "version": 2,
+        "event_type": "MSS",
+        "event_id": row["source_event_key"],
+        "source_event_key": row["source_event_key"],
+        "title": f"{symbol} · {name}",
+        "event_name": name,
+        "body": body,
+        "symbol": symbol,
+        "opportunity": direction,
+        "broken_pivot": broken,
+        "broken_pivot_price": price,
+        "ipda_location": location or None,
+        "occurred_at": iso(row["occurred_at"]),
+        "destination": destination,
+        "url": destination,
+    }
+
+
 def notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    if row["event_type"] == "MSS":
+        return mss_notification_payload(row)
+    if row["event_type"] == "STDEV":
+        symbol, route = str(row["symbol"]), str(row["route_owner"])
+        detail = row["stdev_context"]
+        tags = {}
+        for tf, tag in detail["timeframes"].items():
+            if tag["status"] == "VALID":
+                value = Decimal(tag["z"])
+                label = ("−" if value < 0 else "+") + f"{value.copy_abs():.2f}SD"
+            else:
+                label = {"NOT_SUPPLIED": "Not supplied", "INVALID": "Invalid",
+                         "CONFLICTING": "Conflicting", "UNAVAILABLE": "Unavailable"}[tag["status"]]
+            tags[tf] = {"label": label, "matches": tag["matches"]}
+        destination = build_push_destination("STDEV", symbol, row)
+        return {
+            "version": 2, "event_type": "STDEV", "event_id": row["source_event_key"],
+            "source_event_key": row["source_event_key"], "symbol": symbol, "route": route,
+            "event_name": f"STDEV · {route}", "title": f"{symbol} · STDEV {route}",
+            "body": f"D {tags['D']['label']} · W {tags['W']['label']} · Price {detail['price']}",
+            "timeframes": tags, "observation_price": detail["price"], "occurred_at": iso(row["occurred_at"]),
+            "destination": destination, "url": destination, "canonical_evidence_ref": destination,
+        }
     symbol = str(row["symbol"])
     route_owner = str(row["route_owner"])
     previous_route_owner = row.get("previous_route_owner")

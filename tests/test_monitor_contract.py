@@ -48,7 +48,7 @@ class MonitorContractTests(unittest.TestCase):
         self.assertIn('if (activation) activation.checked', WORKSPACE)
         self.assertIn('if (migration) migration.checked', WORKSPACE)
         self.assertIn('if (nearMiss) nearMiss.checked', WORKSPACE)
-        self.assertIn("structural-intelligence-20261123j", HTML)
+        self.assertRegex(HTML, r'/static/workspace\.js\?v=[^"]+')
 
     def test_notification_inbox_remains_durable_and_distinct(self) -> None:
         self.assertIn('id="notificationInboxButton"', HTML)
@@ -67,9 +67,9 @@ class MonitorContractTests(unittest.TestCase):
         self.assertIn('item.is_read ? "" : " unread"', NOTIFICATIONS)
 
     def test_system_push_click_marks_canonical_inbox_identity_read(self) -> None:
-        self.assertIn('payload.source_event_key', SERVICE_WORKER)
+        self.assertIn('event.notification.data?.source_event_key', SERVICE_WORKER)
         self.assertIn('/api/notifications/inbox/read-by-source', SERVICE_WORKER)
-        self.assertIn('self.clients.openWindow(targetUrl)', SERVICE_WORKER)
+        self.assertIn('self.clients.openWindow(targetUrl.href)', SERVICE_WORKER)
 
     def test_board_uses_canonical_authority_activation_and_pressure(self) -> None:
         for key in (
@@ -84,7 +84,7 @@ class MonitorContractTests(unittest.TestCase):
         self.assertIn("relativeTime(item.activatedAt)", WORKSPACE)
 
     def test_current_and_previous_authority_are_available_in_symbols(self) -> None:
-        self.assertIn('id="detailRange"', HTML)
+        self.assertIn('id="symbolOverviewRows"', HTML)
         self.assertIn('id="migrationPathCanvas"', HTML)
         self.assertIn('id="migrationGenerateButton"', HTML)
         self.assertIn('id="migrationOlderButton"', HTML)
@@ -94,9 +94,11 @@ class MonitorContractTests(unittest.TestCase):
         self.assertIn("midpoint: (lower + upper) / 2", MIGRATION_PATH)
         self.assertIn("a.time - b.time", MIGRATION_PATH)
         self.assertIn("previous.item.chainId !== point.item.chainId", MIGRATION_PATH)
-        self.assertIn('id="symbolNearMissRows"', HTML)
-        self.assertIn("Observed at (UTC−4)", HTML)
-        self.assertIn("time.textContent = exactTime(value)", WORKSPACE)
+        self.assertNotIn('id="symbolNearMissRows"', HTML)
+        self.assertIn('id="symbolTimeline"', HTML)
+        investigation = (ROOT / "app/static/symbol-investigation.js").read_text(encoding="utf-8")
+        self.assertIn("mapping.nearMissEvidence(detail, history)", investigation)
+        self.assertIn("formatOperatorTimestampUtcMinus4", investigation)
         self.assertNotIn('id="detailLatestEvent"', HTML)
         self.assertNotIn('id="detailPressure"', HTML)
         self.assertNotIn('id="detailPressureEvidence"', HTML)
@@ -105,7 +107,7 @@ class MonitorContractTests(unittest.TestCase):
         self.assertNotIn("View All Near Miss", WORKSPACE)
         self.assertNotIn('id="symbolNearMissLink"', HTML)
         self.assertNotIn('$("#detailPressure")', WORKSPACE)
-        self.assertIn('fetchJson(`${path}/history`)', WORKSPACE)
+        self.assertIn('get(`${path}/history${suffix}`, signal)', WORKSPACE)
         self.assertIn("/api/symbols/${encodeURIComponent(symbol)}", WORKSPACE)
 
     def test_standalone_pressure_is_removed_and_location_distribution_remains(self) -> None:

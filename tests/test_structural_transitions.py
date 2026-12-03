@@ -13,6 +13,8 @@ from app.notifications import (
 from app.repository import EdgeRepository, StructuralTransitionConflict
 from app.validation import ObservationPayload
 from tests.db_support import clean, migrate_and_clean, require_test_database
+from tests.test_structural_intelligence import xcuusd_history
+from app.structural_intelligence import DETECTOR_VERSION
 
 
 BASE_TIME = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
@@ -167,6 +169,45 @@ class LegacyStructuralTransitionRetirementTests(unittest.TestCase):
                 self.assertEqual(cursor.fetchone()[0], 0)
         finally:
             connection.close()
+
+    def test_detector_version_mismatch_keeps_structural_development_non_live(self) -> None:
+        class Cursor:
+            def __init__(self, release_version: str):
+                self.release_version = release_version
+                self.query_count = 0
+                self.insert_parameters = None
+
+            def execute(self, _query, parameters=None):
+                self.query_count += 1
+                if self.query_count == 3:
+                    self.insert_parameters = parameters
+
+            def fetchall(self):
+                return xcuusd_history()
+
+            def fetchone(self):
+                return {
+                    "available": True,
+                    "detector_version": self.release_version,
+                    "live_after": datetime(2026, 11, 1, tzinfo=timezone.utc),
+                }
+
+        stale_release = Cursor("SI-1.0.0")
+        EdgeRepository._record_structural_development(
+            stale_release,
+            symbol="XCUUSD",
+            source_trigger_event_id="trigger-7",
+        )
+        self.assertIsNotNone(stale_release.insert_parameters)
+        self.assertFalse(stale_release.insert_parameters[-1])
+
+        current_release = Cursor(DETECTOR_VERSION)
+        EdgeRepository._record_structural_development(
+            current_release,
+            symbol="XCUUSD",
+            source_trigger_event_id="trigger-7",
+        )
+        self.assertTrue(current_release.insert_parameters[-1])
 
     def test_opposite_activation_keeps_only_independent_mrz_notification(self) -> None:
         self.activate_opposite_route()

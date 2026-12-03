@@ -33,3 +33,7 @@ The restore script stops only `edge2-app`, restores into `edge2-db`, restarts th
 ## Recovery boundary
 
 The Mac checkout contains code and Git history only. Operational observations and MRZ authority live on the remote server and must be recovered from `edge2_pgdata` or a host backup.
+
+## STDEV observation receipts and the historical TradeDesk archive
+
+Migration 029 adds observation-level STDEV receipts. Migration 030 takes exclusive locks on the TradeDesk source tables, reconciles the archive against the source rows, and then removes the old operational fields. Take a verified custom-format backup before rollout and apply the pending migrations to an isolated restore first. Reconcile archive counts and source fingerprints, confirm the archive rejects changes, and check application health. After migration, the full database backup includes both tables. Verify a restored copy contains the same receipt and archive rows and retains the archive write guard.

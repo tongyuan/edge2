@@ -147,6 +147,8 @@ class MRZTransition:
     old_mrz: ActiveMRZ | None
     new_mrz: ActiveMRZ
     details: dict[str, Any]
+    formation_event_ids: tuple[str, ...] = ()
+    decision_event_ids: tuple[str, ...] = ()
 
     @property
     def event_key(self) -> str:

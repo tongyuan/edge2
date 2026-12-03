@@ -1,5 +1,6 @@
 const EDGE_ORIGIN = self.location.origin;
 const SYMBOL_PATTERN = /^[A-Z0-9][A-Z0-9:._-]{0,39}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const CANDIDATE_PATTERN = /^[a-f0-9]{64}$/;
 const OPERATOR_CARD_SECTIONS = new Set([
   "active-mrz",
@@ -7,10 +8,10 @@ const OPERATOR_CARD_SECTIONS = new Set([
   "post-activation",
 ]);
 
-function safeNotificationPath(candidate) {
+function safeNotificationPath(candidate, requireMss = false, requireStdev = false) {
   try {
     const parsed = new URL(typeof candidate === "string" ? candidate : "/", EDGE_ORIGIN);
-    if (parsed.origin !== EDGE_ORIGIN) return "/";
+    if (parsed.origin !== EDGE_ORIGIN || ((requireMss || requireStdev) && parsed.pathname !== "/mrz/symbols")) return "/";
     const symbol = parsed.searchParams.get("symbol");
     if (!symbol || !SYMBOL_PATTERN.test(symbol)) return "/";
     if (parsed.pathname === "/mrz/watchlists") {
@@ -20,6 +21,31 @@ function safeNotificationPath(candidate) {
     }
     if (parsed.pathname === "/") return `/?symbol=${encodeURIComponent(symbol)}`;
     if (parsed.pathname === "/mrz/symbols") {
+      const event = parsed.searchParams.get("event");
+      const kind = parsed.searchParams.get("event_kind");
+      if (requireStdev || kind === "STDEV_OBSERVATION" || event?.startsWith("stdev:")) {
+        const at = parsed.searchParams.get("as_known_at") || "";
+        const instrument = parsed.searchParams.get("instrument_id");
+        if (requireMss || kind !== "STDEV_OBSERVATION" || !/^stdev:[^\u0000-\u001f\u007f]{1,160}$/.test(event || "")
+          || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(at)
+          || !Number.isFinite(Date.parse(at)) || (instrument && !UUID_PATTERN.test(instrument))) return "/";
+        const params = new URLSearchParams({ symbol, tab: "map", event, event_kind: kind, as_known_at: at });
+        if (instrument) params.set("instrument_id", instrument);
+        return `/mrz/symbols?${params}`;
+      }
+      if (requireMss || event?.startsWith("mss:") || ["BULLISH_MSS", "BEARISH_MSS"].includes(kind)) {
+        const checkpoint = parsed.searchParams.get("checkpoint") || "";
+        const instrument = parsed.searchParams.get("instrument_id") || "";
+        const [epoch, publication, extra] = checkpoint.split(":");
+        if (!event?.startsWith("mss:") || !UUID_PATTERN.test(event.slice(4))
+          || !["BULLISH_MSS", "BEARISH_MSS"].includes(kind)
+          || !UUID_PATTERN.test(epoch) || !/^[1-9][0-9]*$/.test(publication || "")
+          || extra !== undefined || !UUID_PATTERN.test(instrument)) return "/";
+        const params = new URLSearchParams({
+          symbol, tab: "map", event, event_kind: kind, checkpoint, instrument_id: instrument,
+        });
+        return `/mrz/symbols?${params}`;
+      }
       const development = parsed.searchParams.get("development");
       if (development && /^[1-9][0-9]*$/.test(development)) {
         return `/mrz/symbols?symbol=${encodeURIComponent(symbol)}&focus=migration-path&development=${development}`;
@@ -86,11 +112,14 @@ self.addEventListener("push", (event) => {
     "MRZ_MIGRATED",
     "MRZ_NEAR_MISS",
     "STRUCTURAL_DEVELOPMENT",
+    "MSS",
+    "STDEV",
   ].includes(payload.event_type)
     ? payload.event_type
     : null;
   if (!eventType) return;
-  const destination = safeNotificationPath(payload.destination);
+  const destination = safeNotificationPath(payload.destination, eventType === "MSS", eventType === "STDEV");
+  if (["MSS", "STDEV"].includes(eventType) && destination === "/") return;
   event.waitUntil(self.registration.showNotification(payload.title || "EDGE MRZ", {
     body: payload.body || "An authoritative MRZ changed.",
     icon: "/static/edge-intel-radar-icon-192.png",
@@ -110,8 +139,11 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const path = safeNotificationPath(event.notification.data?.destination);
-  const targetUrl = new URL(path, EDGE_ORIGIN).href;
+  const isMss = event.notification.data?.event_type === "MSS";
+  const isStdev = event.notification.data?.event_type === "STDEV";
+  const path = safeNotificationPath(event.notification.data?.destination, isMss, isStdev);
+  if (isStdev && path === "/") return;
+  const targetUrl = new URL(path, EDGE_ORIGIN);
   event.waitUntil((async () => {
     const readPromise = markInboxNotificationRead(
       event.notification.data?.source_event_key,
@@ -124,10 +156,19 @@ self.addEventListener("notificationclick", (event) => {
         return false;
       }
     });
+    if ((isMss || isStdev) && path !== "/") {
+      const origin = new URL(existing?.url || "/mrz/watchlists", EDGE_ORIGIN);
+      if (origin.pathname !== "/mrz/watchlists") {
+        origin.pathname = "/mrz/watchlists";
+        origin.search = "?group=all&window=24H";
+      }
+      origin.searchParams.set("inbox", "open");
+      targetUrl.searchParams.set("return", `${origin.pathname}${origin.search}`);
+    }
     if (existing) {
       try {
         if (typeof existing.navigate === "function") {
-          const navigated = await existing.navigate(targetUrl);
+          const navigated = await existing.navigate(targetUrl.href);
           await Promise.allSettled([readPromise, (navigated || existing).focus()]);
           return;
         }
@@ -135,6 +176,6 @@ self.addEventListener("notificationclick", (event) => {
         // Fall through to a direct destination launch.
       }
     }
-    await Promise.allSettled([readPromise, self.clients.openWindow(targetUrl)]);
+    await Promise.allSettled([readPromise, self.clients.openWindow(targetUrl.href)]);
   })());
 });

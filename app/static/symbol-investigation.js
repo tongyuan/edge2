@@ -1,0 +1,270 @@
+(function initializeSymbolInvestigation(globalObject) {
+  "use strict";
+
+  const stateKinds = new Set(["MRZ_ACTIVATED", "MRZ_MIGRATED"]);
+  const lifecycleLabels = {
+    formed: "Formation", refreshed: "Refresh", replaced: "Replacement", invalidated: "Invalidation",
+    reconciliation: "Reconciliation",
+  };
+  const locations = {
+    deep_discount: "Deep Discount", shallow_discount: "Shallow Discount", at_eqm: "Equilibrium",
+    shallow_premium: "Shallow Premium", deep_premium: "Deep Premium",
+  };
+  const typeLabels = {
+    MRZ_ACTIVATED: "MRZ Activation", MRZ_MIGRATED: "MRZ Migration", MRZ_NEAR_MISS: "Near Miss",
+    BTD_RECLAIM: "BTD Reclaim", STR_REJECTION: "STR Rejection",
+    BULLISH_MSS: "Bullish MSS", BEARISH_MSS: "Bearish MSS",
+  };
+  const human = (value) => String(value || "").replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
+  const instant = (value) => value ? Date.parse(value) : -Infinity;
+  const exactTime = (value) => globalObject.formatOperatorTimestampUtcMinus4?.(value);
+  const label = (item) => item.label || typeLabels[item.event_type] || human(item.event_type);
+  const proof = (version, evidence) => version && evidence ? `${evidence}|${version}` : null;
+
+  function canonicalDecimal(value) {
+    if (value == null || !/^-?\d+(?:\.\d+)?$/.test(String(value))) return null;
+    return String(value).replace(/^(\-?)0+(?=\d)/, "$1").replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  }
+
+  function relatedState(state, sealed) {
+    return sealed && sealed.event_type === state.event_type && sealed.route === state.route
+      && instant(sealed.observed_at) === instant(state.observed_at)
+      && ["lower", "upper", "midpoint"].every((key) => sealed[key] != null && state[key] != null
+        && canonicalDecimal(sealed[key]) !== null && canonicalDecimal(sealed[key]) === canonicalDecimal(state[key]));
+  }
+
+  function create(detail, history, opportunity, sealedHistory = null) {
+    const states = history.states || [];
+    const byKey = new Map(states.map((state) => [state.event_key, state]));
+    const sealedStates = new Map((sealedHistory?.states || []).map((state) => [state.evidence_id, state]));
+    const references = new Map();
+    const publishedReferences = new Map();
+    for (const state of states) {
+      const sealed = sealedStates.get(sealedHistory?.native_mrz_references?.[state.event_key]);
+      const reference = state.version_id ? state : relatedState(state, sealed) ? sealed : null;
+      const key = proof(reference?.version_id, reference?.evidence_id);
+      if (key) {
+        references.set(key, state);
+        if (!state.version_id) publishedReferences.set(state.event_key, {
+          evidence_id: reference.evidence_id, version_id: reference.version_id,
+          checkpoint: sealedHistory?.evidence_snapshot?.verified_checkpoint, verification: reference.verification,
+        });
+      }
+    }
+
+    const stateForRef = (ref) => ref ? references.get(proof(ref.version_id, ref.evidence_id)) : null;
+    const stateForVersion = (version) => version ? [...references.values()].find((state) => {
+      if (state.version_id) return state.version_id === version;
+      return sealedStates.get(sealedHistory?.native_mrz_references?.[state.event_key])?.version_id === version;
+    }) : null;
+    const lifecycleRows = new Map((detail.mrz_lifecycles || []).map((row) => [row.canonical_event_id, row]));
+    // Retain every available history state even if the opportunity projection has no corresponding zone.
+    const mrz = states.map((state, index) => {
+      const candidate = lifecycleRows.get(state.event_key);
+      const zone = candidate && (!state.version_id || candidate.version_id === state.version_id) ? candidate : null;
+      const successorVisible = zone?.ended_effective_at && states[index + 1]?.observed_at
+        && instant(zone.ended_effective_at) === instant(states[index + 1].observed_at);
+      return { ...zone, ...state, symbol: detail.symbol, published_reference: publishedReferences.get(state.event_key), zoneAvailable: Boolean(zone), canonical_event_id: state.event_key,
+        category: state.event_type === "MRZ_ACTIVATED" ? "ACT" : "MRZ",
+        effective_at: state.observed_at, known_at: state.first_known_at,
+        ended_effective_at: successorVisible ? zone.ended_effective_at : null,
+        ended_known_at: successorVisible ? zone.ended_known_at : null,
+        lower_bound: state.lower, upper_bound: state.upper, price: state.midpoint, stateKey: state.event_key };
+    });
+    const mapping = globalObject.edgeZoneMapping || (typeof require === "function" && require("./zone-mapping.js"));
+    const near = mapping.nearMissEvidence(detail, history).rows;
+
+    const intelligence = detail.structural_intelligence || {};
+    const pivots = new Map();
+    for (const pivot of [...(intelligence.pivots || []), intelligence.latest_development].filter(Boolean)) {
+      if (!pivot.development_id) continue;
+      const confirmed = pivot.maturity === "confirmed";
+      const anchor = byKey.get(pivot.pivot_event_key);
+      const confirmation = byKey.get(pivot.confirmation_event_key);
+      pivots.set(pivot.development_id, { ...pivot, canonical_event_id: pivot.development_id,
+        event_type: `STRUCTURAL_${pivot.type}_${pivot.maturity.toUpperCase()}`,
+        category: confirmed && ["HH", "HL", "LH", "LL"].includes(pivot.type) ? pivot.type : "pivot",
+        label: `${pivot.type} · ${human(pivot.maturity)}`, effective_at: pivot.event_time,
+        known_at: pivot.confirmation_time || pivot.first_known_time, price: pivot.midpoint,
+        stateKey: anchor?.event_key, activation_event_key: anchor?.activation_event_key,
+        confirmation_at: confirmation?.observed_at, confirmation_ref: pivot.confirmation_version_id || confirmation?.event_key });
+    }
+
+    const opportunities = opportunity?.opportunity_history || [];
+    const mss = (opportunity?.mss_history || []).map((event) => {
+      const trigger = stateForRef(event.trigger_evidence);
+      const triggerVersion = event.trigger_evidence?.version_id;
+      const broken = stateForVersion(event.broken_reference?.anchor_version_id);
+      const lifecycle = opportunities.find((candidate) => candidate.formation?.mss_id === event.mss_id)
+        || (triggerVersion && opportunities.find((candidate) => candidate.direction === event.direction
+          && candidate.transitions?.some((transition) => transition.action === "refreshed"
+            && transition.checkpoint === event.checkpoint
+            && transition.migration_evidence?.version_id === triggerVersion)));
+      return { ...event, canonical_event_id: `mss:${event.mss_id}`, category: "MSS",
+        effective_at: event.occurred_at, known_at: event.seal_recorded_at,
+        stateKey: trigger?.event_key, brokenStateKey: broken?.event_key,
+        previousStateKey: stateForVersion(event.previous_migration_version_id)?.event_key,
+        lower_bound: trigger?.lower, upper_bound: trigger?.upper, price: event.migration_midpoint,
+        route: trigger?.route, opportunity_id: lifecycle?.opportunity_id, opportunity_status: lifecycle?.status,
+        verification: "Verified sealed MSS" };
+    });
+    const representedFormations = new Set(mss.map((event) => event.mss_id));
+    const transitions = opportunities.flatMap((lifecycle) => {
+      const changes = (lifecycle.transitions || []).filter((item) => Object.hasOwn(lifecycleLabels, item.action)
+        && (item.action !== "formed" || !representedFormations.has(lifecycle.formation?.mss_id)));
+      if (lifecycle.status === "replaced" && lifecycle.closure) changes.push({ ...lifecycle.closure, action: "replaced" });
+      if (lifecycle.status === "superseded_unresolved" && lifecycle.reconciliation
+        && !changes.some((item) => item.action === "reconciliation")) {
+        changes.push({ ...lifecycle.reconciliation, action: "reconciliation" });
+      }
+      return changes.map((change) => {
+        const trigger = stateForRef(change.migration_evidence);
+        return { ...change, symbol: detail.symbol, canonical_event_id: `opportunity:${lifecycle.opportunity_id}:${change.action}:${change.checkpoint || "retained"}`,
+          category: lifecycle.direction, label: `${lifecycle.direction} · ${lifecycleLabels[change.action]}`,
+          event_type: `OPPORTUNITY_${change.action.toUpperCase()}`,
+          effective_at: change.occurred_at, known_at: change.seal_recorded_at,
+          opportunity_id: lifecycle.opportunity_id, opportunity_status: lifecycle.status, superseded_by: lifecycle.superseded_by,
+          stateKey: trigger?.event_key, activation_event_key: trigger?.activation_event_key,
+          price: change.migration_evidence?.midpoint, verification: "Sealed lifecycle record" };
+      });
+    });
+    const source = [...mrz, ...near, ...pivots.values(), ...mss, ...transitions,
+      ...(detail.observations || []).map((item) => ({ ...item, category: "observation" })),
+      ...(globalObject.edgeStdevView?.eventRows(detail) || [])];
+    const order = (item) => Number(item.publication_no || item.checkpoint?.split(":").at(-1) || 0);
+    const unique = new Map(source.filter((item) => item.canonical_event_id).map((item) => [item.canonical_event_id, item]));
+    const rows = [...unique.values()].sort((a, b) => instant(b.effective_at || b.known_at) - instant(a.effective_at || a.known_at)
+      || order(b) - order(a) || (b.sequence || 0) - (a.sequence || 0) || instant(b.known_at) - instant(a.known_at)
+      || a.canonical_event_id.localeCompare(b.canonical_event_id));
+    return { rows, mrz, near, mss, current: mrz.at(-1) || null, states };
+  }
+
+  function resolve(model, options = {}) {
+    const { event, evidenceId, versionId, kind, development } = options;
+    const exact = model.rows.find((row) => (development && row.development_id === development)
+      || (event && row.canonical_event_id === event && (!kind || row.event_type === kind)
+        && (!evidenceId || row.evidence_id === evidenceId || row.trigger_evidence?.evidence_id === evidenceId)
+        && (!versionId || row.version_id === versionId || row.trigger_evidence?.version_id === versionId)));
+    if (exact) return exact;
+    if (kind === "BULLISH_MSS" || kind === "BEARISH_MSS") return null;
+    if (evidenceId || versionId) {
+      const matches = (row) => (!evidenceId || row.evidence_id === evidenceId) && (!versionId || row.version_id === versionId);
+      return model.mrz.find(matches) || model.rows.find(matches) || null;
+    }
+    if (!event) return null;
+    const aliases = model.rows.filter((row) => (!kind || row.event_type === kind)
+      && [row.source_event_id, row.trigger_event_id, row.formation?.source_event_id, row.episode_key, ...(row.episodeAliases || []), row.mss_id].includes(event));
+    return aliases.length === 1 ? aliases[0] : null;
+  }
+
+  function filtered(rows, mode) {
+    return mode === "all" ? rows : mode === "key" ? rows.filter((row) => !["observation", "STDEV"].includes(row.category))
+      : rows.filter((row) => row.category === mode);
+  }
+
+  function render(target, selected, { onCurrent, current, unavailable, historical = false, copySelected, mappingZone } = {}) {
+    const doc = target.ownerDocument;
+    const element = (tag, className, text) => {
+      const result = doc.createElement(tag);
+      result.className = className;
+      if (text != null) result.textContent = text;
+      return result;
+    };
+    const heading = element("div", "investigation-evidence-heading");
+    heading.append(element("strong", "", selected ? label(selected) : "No evidence selected"));
+    const actions = element("div", "symbol-selected-actions");
+    if (current) {
+      const reset = element("button", "quiet-button", "Current MRZ");
+      reset.type = "button";
+      reset.addEventListener("click", onCurrent);
+      actions.append(reset);
+    }
+    if (copySelected) {
+      const copy = element("button", "quiet-button", "Copy Selected");
+      const feedback = element("small", "symbol-copy-feedback");
+      feedback.setAttribute("role", "status");
+      copy.type = "button";
+      copy.title = selected?.category === "MSS"
+        ? "Copy this verified MSS and its supporting MRZ sequence"
+        : "Copy this exact zone from the selected evidence scope";
+      copy.addEventListener("click", () => globalObject.edgeZoneMapping.copyWithFeedback(copy, feedback, copySelected));
+      actions.prepend(copy, feedback);
+    }
+    heading.append(actions);
+    target.replaceChildren(heading);
+    delete target.dataset.eventId;
+    if (unavailable) target.append(element("p", "investigation-limitation", unavailable));
+    if (!selected) return;
+    target.dataset.eventId = selected.canonical_event_id;
+    const isMrz = stateKinds.has(selected.event_type);
+    const isNear = selected.category === "NM";
+    const isMss = selected.category === "MSS";
+    const isStdev = selected.category === "STDEV";
+    const isPivot = Boolean(selected.development_id);
+    const isOpportunity = ["BUY", "SELL"].includes(selected.category);
+    let prices;
+    if (isMss) {
+      const broken = selected.broken_reference;
+      prices = broken ? [[`Broken ${broken.type} price`, broken.midpoint]] : [];
+    } else if (isMrz || isNear) {
+      prices = [["Upper bound", selected.upper_bound], ["Midpoint", selected.price], ["Lower bound", selected.lower_bound]];
+    } else {
+      prices = [[isPivot ? "Pivot price" : isOpportunity ? "Referenced migration midpoint" : "Observation price", selected.price]];
+    }
+    const headline = element("dl", "investigation-facts");
+    const field = (list, term, value) => {
+      if (value == null || value === "") return;
+      const group = element("div", "");
+      group.append(element("dt", "", term), element("dd", "", value));
+      list.append(group);
+    };
+    field(headline, "Occurred at (UTC−4)", exactTime(selected.effective_at));
+    if (!isMss) field(headline, "Route", selected.route);
+    if (isStdev) field(headline, "Observation", human(selected.observation_type));
+    const location = (selected.ipda_location || selected.structural_location || selected.formation_ipda_location || "").replace(/_core_mrz$/, "");
+    field(headline, "IPDA Location", selected.ipda_location_label || locations[location] || human(location));
+    if (isNear) {
+      const deviation = mappingZone ? mappingZone.deviation : selected.deviation_pct;
+      field(headline, "% Deviation", deviation != null && Number.isFinite(Number(deviation))
+        ? `${Number(deviation).toFixed(2)}%` : "Unavailable");
+      if (!mappingZone) target.append(element("p", "investigation-limitation", historical
+        ? "Copy Selected is unavailable for Near Miss in Historical Replay."
+        : selected.exportIssue || "The selected candidate could not be matched to the export evidence."));
+    }
+    field(headline, isMss ? "Opportunity" : "Opportunity direction",
+      isOpportunity ? selected.category : isMss && selected.opportunity_status ? selected.direction : null);
+    const status = human(selected.opportunity_status);
+    field(headline, "Opportunity Status", isMss && historical && status ? `${status} at replay boundary` : status);
+    target.append(headline);
+    if (isStdev) target.append(globalObject.edgeStdevView.observationDetails(doc, selected));
+    const levels = element("div", "investigation-prices");
+    for (const [name, value] of prices) {
+      if (value == null || !/^-?\d+(\.\d+)?$/.test(String(value))) continue;
+      const card = element("div", "investigation-price");
+      card.append(element("span", "", name), element("strong", "", String(value)));
+      levels.append(card);
+    }
+    if (levels.childElementCount) target.append(levels);
+    if (isMss) return;
+    const facts = element("dl", "investigation-facts");
+    field(facts, "Transition reason", human(selected.reason));
+    if (selected.formation?.episode_key && (selected.formation.observed_at !== selected.effective_at
+      || canonicalDecimal(selected.formation.candidate_lower) !== canonicalDecimal(selected.lower_bound)
+      || canonicalDecimal(selected.formation.candidate_upper) !== canonicalDecimal(selected.upper_bound)
+      || canonicalDecimal(selected.formation.deviation_pct) !== canonicalDecimal(selected.deviation_pct))) {
+      const origin = selected.formation;
+      field(facts, "Recorded formation bounds", [origin.candidate_lower, origin.candidate_upper].every((v) => v != null)
+        ? `${origin.candidate_lower} – ${origin.candidate_upper}` : null);
+      field(facts, "Recorded formation midpoint", origin.candidate_midpoint);
+      field(facts, "Recorded formation % Deviation", origin.deviation_pct ? `${origin.deviation_pct}%` : null);
+    }
+    if (facts.childElementCount) target.append(facts);
+    if (selected.historicalVersion) {
+      target.append(element("p", "investigation-limitation", "This recorded event is outside the active chart projection."));
+    }
+  }
+
+  const api = { create, resolve, filtered, label, render };
+  globalObject.edgeSymbolInvestigation = api;
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+})(typeof window === "undefined" ? globalThis : window);

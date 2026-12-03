@@ -32,6 +32,11 @@
       initialRangeDays: rangeDays,
       initialViewport,
       initialSelectedEventId: params.get("event") || null,
+      initialStdev: {
+        enabled: params.get("stdev") === "1",
+        timeframe: ["any", "D", "W", "both"].includes(params.get("stdev_timeframe")) ? params.get("stdev_timeframe") : "any",
+        depth: [1, 2, 3, 4].includes(Number(params.get("stdev_depth"))) ? Number(params.get("stdev_depth")) : 1,
+      },
       detailsCollapsed: storedCollapsed(symbol),
       returnUrl,
       onRangeChange: (days) => {

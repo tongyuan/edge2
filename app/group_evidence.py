@@ -32,16 +32,7 @@ LIMITATIONS = [
     "Historical evidence is attributed to membership at the response snapshot.",
     "Current pressure is a present snapshot, not a windowed historical series.",
     "No event from an event-driven tracker is not proof that its source was freshly evaluated.",
-    "OTE activity is unavailable until the supported EDGE_BOT feed is connected.",
 ]
-OTE_NOT_CONNECTED = {
-    "status": "not_connected",
-    "message": "OTE feed not connected",
-    "source": "EDGE_BOT",
-    "daily": None,
-    "weekly": None,
-    "latest": None,
-}
 
 
 def _iso(value: datetime | str | None) -> str | None:
@@ -292,6 +283,9 @@ def _location_activity(
             ),
             "fresh_observation_count": len(valid_observations),
             "latest_observed_at": _iso(valid_observations[-1][0].observed_at),
+            "latest_location": valid_observations[-1][1],
+            "latest_event_id": valid_observations[-1][0].event_id,
+            "comparison_event_id": endpoint.get("comparison_event_id") if endpoint else None,
             "transition_count": symbol_change_count,
         })
     records.sort(key=lambda item: (item["occurred_at"], item["id"]), reverse=True)
@@ -324,10 +318,11 @@ def _location_flow(
         for row in location_activity.get("coverage", {}).get("members", ())
     }
     for symbol in members:
+        item = coverage.get(symbol, {})
         records = changes.get(symbol, [])
         if records:
-            start = str(records[0]["previous_location"])
-            current = str(records[-1]["new_location"])
+            start = str(item["comparison_location"])
+            current = str(item["latest_location"])
             direction = (
                 "higher" if LOCATION_KEYS.index(current) > LOCATION_KEYS.index(start)
                 else "lower" if LOCATION_KEYS.index(current) < LOCATION_KEYS.index(start)
@@ -346,7 +341,6 @@ def _location_flow(
                 "latest_event_at": records[-1]["occurred_at"],
             })
             continue
-        item = coverage.get(symbol, {})
         if item.get("status") == "no_change":
             location = str(item["comparison_location"])
             paths[(location, location)].append(symbol)
@@ -1090,6 +1084,7 @@ def _mrz_activity_records(
             "event_type": event_type,
             "symbol": symbol,
             "occurred_at": _iso(row["occurred_at"]),
+            "recorded_at": _iso(row.get("created_at")),
             "direction": direction,
             "route_owner": str(row["route_owner"]),
             "previous_route_owner": row.get("previous_route_owner"),
@@ -1174,7 +1169,7 @@ def _activity(
     )
     by_tracker = {
         tracker: sum(item["tracker"] == tracker for item in records)
-        for tracker in ("ipda", "mrz", "near_miss", "structural_transition", "ote")
+        for tracker in ("ipda", "mrz", "near_miss", "structural_transition")
     }
     by_event_type = {
         event_type: sum(item.get("event_type") == event_type for item in records)
@@ -1237,7 +1232,6 @@ def _activity(
                 "status": "episode_history_available",
                 "semantics": "episode_lifecycle_records",
             },
-            "ote": dict(OTE_NOT_CONNECTED),
         },
         "classification_basis": (
             "qualifying_recorded_change"
@@ -1489,7 +1483,6 @@ def build_named_group_evidence(
             },
             "coverage": {
                 "ipda": location_activity.get("coverage", {}),
-                "ote": dict(OTE_NOT_CONNECTED),
             },
             "classification_basis": "activity_projection_failed",
         }
@@ -1580,7 +1573,6 @@ def build_named_group_evidence(
             "last_pressure_event_id": last_pressure.get("event_id"),
             "last_pressure_vs_current": last_pressure.get("comparison"),
             "near_miss": latest_near_miss,
-            "ote": dict(OTE_NOT_CONNECTED),
             "current_observed_at": _iso(endpoint.get("current_observed_at")),
             "structural_available": symbol not in unavailable_structural,
         })
@@ -1613,7 +1605,6 @@ def build_named_group_evidence(
         "structural_intelligence": structural_intelligence,
         "activity": activity,
         "near_miss": near_miss,
-        "ote": dict(OTE_NOT_CONNECTED),
         "members": member_rows,
         "directional": {
             "current_pressure": current_pressure,
@@ -1625,6 +1616,36 @@ def build_named_group_evidence(
     }
 
 
+def _radar_location_flow(detail: Mapping[str, Any]) -> dict[str, Any]:
+    flow = detail["location_flow"]
+    coverage = detail["activity"]["coverage"].get("ipda", {})
+    evidence = {row["symbol"]: row for row in coverage.get("members", ())}
+    contributors = defaultdict(list)
+    for member in flow["members"]:
+        if member["direction"] == "unavailable":
+            continue
+        row = evidence[member["symbol"]]
+        key = (member["start_location"], member["current_location"], member["direction"])
+        contributors[key].append({
+            "symbol": member["symbol"],
+            "comparison_observed_at": row["comparison_observed_at"],
+            "current_observed_at": row["latest_observed_at"],
+            "comparison_event_id": row["comparison_event_id"],
+            "current_event_id": row["latest_event_id"],
+        })
+    return {
+        "summary": flow["summary"],
+        "baseline_unavailable": sum(row.get("reason") == "comparison_location_unavailable" for row in evidence.values()),
+        "current_unavailable": sum(row.get("reason") == "no_comparable_observation_in_window" for row in evidence.values()),
+        "cells": [{
+            "key": f"{start}:{end}", "fromKey": start, "toKey": end, "fromLabel": LOCATION_LABELS[start],
+            "toLabel": LOCATION_LABELS[end], "direction": direction, "count": len(rows), "contributors": rows,
+        } for (start, end, direction), rows in sorted(
+            contributors.items(), key=lambda item: tuple(LOCATION_KEYS.index(key) for key in item[0][:2])
+        )],
+    }
+
+
 def _summary_group(detail: Mapping[str, Any]) -> dict[str, Any]:
     structural = detail.get("structural", {})
     directional = detail.get("directional", {})
@@ -1633,11 +1654,27 @@ def _summary_group(detail: Mapping[str, Any]) -> dict[str, Any]:
     latest_directional = directional.get("latest_pressure_events", {})
     migrations = directional.get("mrz_migrations", {})
     group = detail["group"]
+    intelligence = detail.get("structural_intelligence", {})
+    latest_activity = {}
+    for record in detail["activity"]["records"]:
+        latest_activity.setdefault(record["symbol"], record["occurred_at"])
     return {
         "id": group["id"],
         "name": group["name"],
         "updated_at": group["updated_at"],
         "membership_total": group["member_count"],
+        "location_flow": _radar_location_flow(detail),
+        "members": [{
+            "symbol": member["symbol"],
+            "location": member["location"],
+            "location_label": member["location_label"],
+            "migration_structure": member["migration_structure"],
+            "migration_structure_label": member["structural_intelligence"].get("migration_structure_label"),
+            "latest_activity_at": latest_activity.get(member["symbol"]),
+        } for member in detail["members"]],
+        "migration_structure": (
+            intelligence["summary"] if intelligence.get("status") == "available" else None
+        ),
         "latest_relevant_evidence_at": detail.get("latest_relevant_evidence_at"),
         "coverage": detail.get("coverage", {}),
         "activity": {
@@ -1661,10 +1698,77 @@ def _summary_group(detail: Mapping[str, Any]) -> dict[str, Any]:
         },
         "migrations": migrations.get("summary", {"status": "unavailable"}),
         "near_miss": detail.get("near_miss", {"status": "unavailable"}),
-        "ote": detail.get("ote", dict(OTE_NOT_CONNECTED)),
         "status": detail.get("status", "available"),
         "limitations": [],
     }
+
+
+def _radar_tracker(details: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Present the existing period event/episode units with their group attribution."""
+    rows: dict[str, dict[str, Any]] = {}
+    counts: dict[str, dict[str, int | None]] = {}
+    categories = {"MRZ_ACTIVATED": "ACT", "MRZ_MIGRATED": "MRZ"}
+    for detail in details:
+        group_id = str(detail["group"]["id"])
+        activity = detail["activity"]
+        available = activity["summary"].get("record_count") is not None
+        near = detail["near_miss"]
+        episodes = {item["episode_key"]: item for item in near.get("episodes", ())}
+        migrations = {
+            item["event_key"]: item
+            for item in detail.get("directional", {}).get("mrz_migrations", {}).get("events", ())
+        }
+        counts[group_id] = {
+            "NM": activity["summary"].get("near_miss_episode_count") if near["status"] == "available" else None,
+            "ACT": activity["summary"].get("by_event_type", {}).get("MRZ_ACTIVATED") if available else None,
+            "MRZ": activity["summary"].get("by_event_type", {}).get("MRZ_MIGRATED") if available else None,
+        }
+        for record in activity["records"]:
+            category = categories.get(record["event_type"])
+            if category is None and record["tracker"] != "near_miss":
+                continue
+            event_id = record["source_event_id"]
+            episode = episodes.get(event_id) if record["tracker"] == "near_miss" else None
+            if episode is not None:
+                category = "NM"
+            if category is None:
+                continue
+            key = f"{category}:{event_id}"
+            if key not in rows:
+                migration = migrations.get(event_id, {})
+                rows[key] = {
+                    "category": category,
+                    "event_id": event_id,
+                    "symbol": record["symbol"],
+                    "occurred_at": record["occurred_at"],
+                    "recorded_at": record.get("recorded_at"),
+                    "route": record["route_owner"],
+                    "direction": migration.get("direction", "unknown") if category == "MRZ" else None,
+                    "previous_lower": record.get("previous_lower"),
+                    "previous_upper": record.get("previous_upper"),
+                    "next_lower": record.get("next_lower"),
+                    "next_upper": record.get("next_upper"),
+                    "group_ids": [],
+                }
+                if episode is not None:
+                    rows[key].update({
+                        "candidate_event_id": episode["candidate_event_id"],
+                        "candidate_timestamp": episode["candidate_timestamp"],
+                        "candidate_lower": episode["candidate_lower"],
+                        "candidate_upper": episode["candidate_upper"],
+                        "minimum_required_allowance_pct": episode["minimum_required_allowance_pct"],
+                        "started_at": episode["started_at"],
+                        "ended_at": episode["ended_at"],
+                        "lifecycle_events": {},
+                    })
+            row = rows[key]
+            if group_id not in row["group_ids"]:
+                row["group_ids"].append(group_id)
+            if episode is not None:
+                row["lifecycle_events"][record["lifecycle"]] = record["occurred_at"]
+    return {"groups": counts, "records": sorted(
+        rows.values(), key=lambda row: (row["occurred_at"], row["event_id"]), reverse=True,
+    )}
 
 
 def build_all_groups_evidence(inputs: Mapping[str, Any]) -> dict[str, Any]:
@@ -1718,6 +1822,7 @@ def build_all_groups_evidence(inputs: Mapping[str, Any]) -> dict[str, Any]:
         "status": status,
         "window": _snapshot(inputs),
         "membership_semantics": "current_membership_at_snapshot",
+        "radar_tracker": _radar_tracker(details),
         "scope_totals": {
             "group_count": len(groups),
             "member_slots": sum(len(group.get("members", ())) for group in groups),
@@ -1752,7 +1857,6 @@ def build_all_groups_evidence(inputs: Mapping[str, Any]) -> dict[str, Any]:
                 "mrz": len(migration_records),
                 "near_miss": len(near_miss_episode_keys),
                 "activation": len(activation_records),
-                "ote": 0,
             },
             "changed_groups": sum(
                 detail.get("activity", {}).get("status") == "changed"
@@ -1767,7 +1871,6 @@ def build_all_groups_evidence(inputs: Mapping[str, Any]) -> dict[str, Any]:
                 for detail in details
             ),
         },
-        "ote": dict(OTE_NOT_CONNECTED),
         "groups": [_summary_group(detail) for detail in details],
         "empty_state": "No saved groups." if not groups else None,
         "limitations": list(LIMITATIONS),

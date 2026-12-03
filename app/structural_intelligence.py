@@ -14,7 +14,7 @@ from hashlib import sha256
 from typing import Any, Mapping, Sequence
 
 
-DETECTOR_VERSION = "SI-1.0.0"
+DETECTOR_VERSION = "SI-1.1.0"
 SCHEMA_VERSION = "structural-intelligence.v2"
 
 ROUTE_HYPOTHESIS_LABELS = {
@@ -33,7 +33,7 @@ class MRZState:
     symbol: str
     route: str
     occurred_at: datetime
-    first_known_at: datetime
+    first_known_at: datetime | None
     lower: Decimal
     upper: Decimal
     midpoint: Decimal
@@ -72,8 +72,11 @@ def canonical_states(
     rows: Sequence[Mapping[str, Any]],
     *,
     as_known_at: datetime | str | None = None,
+    checkpoint_ordered: bool = False,
 ) -> list[MRZState]:
     """Normalize canonical activation/migration states at an as-known cutoff."""
+    if checkpoint_ordered and as_known_at is not None:
+        raise ValueError("Sealed states cannot be filtered using a legacy timestamp")
     cutoff = _time(as_known_at) if as_known_at is not None else None
     states: list[MRZState] = []
     seen: set[str] = set()
@@ -84,11 +87,11 @@ def canonical_states(
         if not event_key or event_key in seen:
             continue
         occurred_at = _time(row["occurred_at"])
-        first_known_at = _time(
+        first_known_at = None if checkpoint_ordered else _time(
             _value(row, "first_known_at", "created_at", "received_at")
             or occurred_at
         )
-        if cutoff and (occurred_at > cutoff or first_known_at > cutoff):
+        if cutoff and (occurred_at > cutoff or first_known_at is None or first_known_at > cutoff):
             continue
         lower = _decimal(_value(row, "new_core_mrz_lower", "lower", "to_lower"))
         upper = _decimal(_value(row, "new_core_mrz_upper", "upper", "to_upper"))
@@ -113,7 +116,8 @@ def canonical_states(
             )
         )
         seen.add(event_key)
-    states.sort(key=lambda state: (state.occurred_at, state.first_known_at, state.sequence, state.event_key))
+    if not checkpoint_ordered:
+        states.sort(key=lambda state: (state.occurred_at, state.first_known_at, state.sequence, state.event_key))
     return states
 
 
@@ -137,6 +141,7 @@ def _pivot_payload(
     maturity: str,
     supporting: Sequence[MRZState],
     confirmation: MRZState | None,
+    comparison: MRZState | None = None,
 ) -> dict[str, Any]:
     first_known = confirmation.first_known_at if confirmation else state.first_known_at
     return {
@@ -155,6 +160,10 @@ def _pivot_payload(
         # allow historical evidence to cross a live-alert activation boundary.
         "first_known_time": _iso(first_known),
         "confirmation_time": _iso(confirmation.first_known_at) if confirmation else None,
+        "confirmation_occurred_at": _iso(confirmation.occurred_at) if confirmation else None,
+        "comparison_event_key": comparison.event_key if comparison else None,
+        **({"confirmation_event_key": confirmation.event_key if confirmation else None}
+           if state.first_known_at is None else {}),
         "supporting_event_ids": [item.event_key for item in supporting],
         "detector_version": DETECTOR_VERSION,
     }
@@ -171,11 +180,13 @@ def _confirmed_pivots(states: Sequence[MRZState]) -> list[dict[str, Any]]:
         outgoing = _compare(after.midpoint, current.midpoint, tick)
         if incoming > 0 and outgoing < 0:
             label = "HIGH" if previous_high is None else ("HH" if _compare(current.midpoint, previous_high.midpoint, tick) > 0 else "LH" if _compare(current.midpoint, previous_high.midpoint, tick) < 0 else "EH")
-            pivots.append(_pivot_payload(state=current, kind=label, maturity="confirmed", supporting=(before, current, after), confirmation=after))
+            pivots.append(_pivot_payload(state=current, kind=label, maturity="confirmed", supporting=(before, current, after),
+                                        confirmation=after, comparison=previous_high))
             previous_high = current
         elif incoming < 0 and outgoing > 0:
             label = "LOW" if previous_low is None else ("HL" if _compare(current.midpoint, previous_low.midpoint, tick) > 0 else "LL" if _compare(current.midpoint, previous_low.midpoint, tick) < 0 else "EL")
-            pivots.append(_pivot_payload(state=current, kind=label, maturity="confirmed", supporting=(before, current, after), confirmation=after))
+            pivots.append(_pivot_payload(state=current, kind=label, maturity="confirmed", supporting=(before, current, after),
+                                        confirmation=after, comparison=previous_low))
             previous_low = current
     return pivots
 
@@ -242,6 +253,52 @@ def _directional_structure(states: Sequence[MRZState], pivots: Sequence[Mapping[
     return "undetermined"
 
 
+def _structural_sequence(
+    pivots: Sequence[Mapping[str, Any]],
+    *developments: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Return chronological, de-duplicated structural evidence.
+
+    Turning-point pivots are confirmed by a later canonical state. Terminal
+    HH/LL extensions are confirmed by the latest state itself and therefore do
+    not appear in ``_confirmed_pivots``. They still have to participate in the
+    current lifecycle classification and displayed sequence.
+    """
+    sequence = [dict(item) for item in pivots]
+    known_ids = {str(item.get("development_id", "")) for item in sequence}
+    for development in developments:
+        if not development:
+            continue
+        identity = str(development.get("development_id", ""))
+        if identity and identity in known_ids:
+            continue
+        sequence.append(dict(development))
+        if identity:
+            known_ids.add(identity)
+    sequence.sort(
+        key=lambda item: (
+            int(item.get("migration_sequence", 0)),
+            str(item.get("first_known_time") or ""),
+            str(item.get("development_id") or ""),
+        )
+    )
+    return sequence
+
+
+def _is_opposing_development(
+    migration_structure: str,
+    development: Mapping[str, Any] | None,
+) -> bool:
+    if not development:
+        return False
+    kind = str(development.get("type", ""))
+    return (
+        migration_structure == "ascending" and kind in {"LH", "LL"}
+    ) or (
+        migration_structure == "descending" and kind in {"HH", "HL"}
+    )
+
+
 def _route_hypothesis(
     states: Sequence[MRZState],
     migration_structure: str,
@@ -290,16 +347,24 @@ def classify_structural_history(
     rows: Sequence[Mapping[str, Any]],
     *,
     as_known_at: datetime | str | None = None,
+    checkpoint_ordered: bool = False,
 ) -> dict[str, Any]:
-    states = canonical_states(rows, as_known_at=as_known_at)
+    states = canonical_states(rows, as_known_at=as_known_at, checkpoint_ordered=checkpoint_ordered)
     symbol = states[0].symbol if states else ""
     pivots = _confirmed_pivots(states)
-    structure = _directional_structure(states, pivots)
     developing = _latest_developing_pivot(states, pivots)
     extension = _meaningful_extension(states, pivots)
+    confirmed_sequence = _structural_sequence(pivots, extension)
+    structure = _directional_structure(states, confirmed_sequence)
     latest_development = developing or extension or (pivots[-1] if pivots else None)
-    if developing and structure in {"ascending", "descending"}:
+    if (
+        developing
+        and structure in {"ascending", "descending"}
+        and _is_opposing_development(structure, developing)
+    ):
         structure = "transitional"
+
+    display_sequence = _structural_sequence(confirmed_sequence, developing)
 
     hypothesis, eligible_route, alignment = _route_hypothesis(states, structure)
     evidence_state = (
@@ -323,7 +388,16 @@ def classify_structural_history(
         "evidence_state": evidence_state,
         "latest_development": latest_development,
         "pivots": pivots,
-        "recent_sequence": [item["type"] for item in pivots[-4:]],
+        "recent_sequence": [item["type"] for item in display_sequence[-4:]],
+        "recent_sequence_details": [
+            {
+                "type": item["type"],
+                "maturity": item["maturity"],
+                "migration_sequence": item["migration_sequence"],
+                "development_id": item["development_id"],
+            }
+            for item in display_sequence[-4:]
+        ],
         "states": [
             {
                 "event_key": state.event_key,

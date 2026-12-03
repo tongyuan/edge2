@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import hashlib
 import json
 import logging
@@ -20,6 +22,7 @@ from app.concentration import (
     ConcentrationResult,
     evaluate_concentration,
 )
+from app.cel_capture import capture_revision, open_capture, writer_epoch
 from app.db import connect, transaction
 from app.domain import (
     ActivationSource,
@@ -32,7 +35,7 @@ from app.domain import (
     Route,
     StructuralLocation,
 )
-from app.group_tracking import SavedGroupNameConflict
+from app.group_tracking import SavedGroupNameConflict, SavedGroupRevisionConflict
 from app.state_engine import effective_instrument_tick, replay_symbol
 from app.structure import (
     classify_ipda_location,
@@ -620,9 +623,13 @@ class EdgeRepository:
         self.database_url = database_url
 
     def ingest(self, payload: ObservationPayload, price_tick: Decimal) -> IngestionOutcome:
+        return self._ingest(payload, price_tick)
+
+    def _ingest(self, payload, price_tick, *, connection=None, historical_recovery=False):
         raw_payload = payload.model_dump(mode="json", exclude={"webhook_secret"})
-        with transaction(self.database_url) as connection:
+        with (nullcontext(connection) if connection is not None else transaction(self.database_url)) as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                epoch = writer_epoch(cursor, payload.symbol)
                 cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (payload.symbol,))
                 cursor.execute(
                     "SELECT EXISTS (SELECT 1 FROM active_mrz WHERE symbol = %s) AS active",
@@ -656,13 +663,19 @@ class EdgeRepository:
                 )
                 inserted = cursor.fetchone()
                 if inserted is None:
-                    cursor.execute(
-                        """
-                        UPDATE ingestion_metrics
-                        SET duplicate_payload_count = duplicate_payload_count + 1
-                        WHERE singleton = TRUE
-                        """
-                    )
+                    if epoch:
+                        cursor.execute("SELECT raw_payload FROM observations WHERE event_id = %s", (payload.event_id,))
+                        previous = cursor.fetchone()
+                        if previous and previous["raw_payload"] != raw_payload:
+                            LOGGER.warning("CEL duplicate event ID with different source payload: %s", payload.event_id)
+                    if not historical_recovery:
+                        cursor.execute(
+                            """
+                            UPDATE ingestion_metrics
+                            SET duplicate_payload_count = duplicate_payload_count + 1
+                            WHERE singleton = TRUE
+                            """
+                        )
                     return IngestionOutcome(
                         accepted=False,
                         duplicate=True,
@@ -727,32 +740,41 @@ class EdgeRepository:
                     "SELECT * FROM operator_mrz_promotions WHERE symbol = %s",
                     (payload.symbol,),
                 )
-                promoted_activation = promoted_active_from_row(cursor.fetchone())
+                promotion = cursor.fetchone()
+                promoted_activation = promoted_active_from_row(promotion)
                 replay = replay_symbol(
                     symbol_observations,
                     promoted_activation=promoted_activation,
                 )
                 self._replace_derived_state(cursor, replay)
+                if epoch and not historical_recovery:
+                    origin = "forward" if replay.latest_observation.event_id == payload.event_id else "late"
+                    capture = open_capture(cursor, epoch, origin, f"observation:{payload.event_id}")
+                    capture_revision(cursor, capture, payload.symbol, symbol_observations, replay, promotion,
+                                     accepted_observation_id=payload.event_id)
                 self._record_structural_development(
                     cursor,
                     symbol=payload.symbol,
                     source_trigger_event_id=payload.event_id,
+                    historical_recovery=historical_recovery,
                 )
                 self._sync_near_miss_episodes(
                     cursor,
                     symbol=payload.symbol,
                     trigger_event_id=payload.event_id,
                     was_active=was_active,
+                    historical_recovery=historical_recovery,
                 )
-                cursor.execute(
-                    """
-                    UPDATE ingestion_metrics
-                    SET accepted_payload_count = accepted_payload_count + 1,
-                        latest_accepted_webhook_at = %s
-                    WHERE singleton = TRUE
-                    """,
-                    (inserted["received_at"],),
-                )
+                if not historical_recovery:
+                    cursor.execute(
+                        """
+                        UPDATE ingestion_metrics
+                        SET accepted_payload_count = accepted_payload_count + 1,
+                            latest_accepted_webhook_at = %s
+                        WHERE singleton = TRUE
+                        """,
+                        (inserted["received_at"],),
+                    )
                 triggered = tuple(
                     transition
                     for transition in replay.transitions
@@ -823,6 +845,7 @@ class EdgeRepository:
         *,
         symbol: str,
         source_trigger_event_id: str,
+        historical_recovery: bool = False,
     ) -> None:
         """Record derived evidence with a versioned, first-known release gate."""
         cursor.execute(
@@ -864,7 +887,8 @@ class EdgeRepository:
             str(development["first_known_time"]).replace("Z", "+00:00")
         )
         live_eligible = bool(
-            release
+            not historical_recovery
+            and release
             and release["available"]
             and str(release["detector_version"]) == str(current["detector_version"])
             and first_known >= release["live_after"]
@@ -1205,11 +1229,6 @@ class EdgeRepository:
             if payload.entry_confirmed_at is not None
             else None
         )
-        ote_confirmed_at = (
-            datetime.fromtimestamp(payload.ote_confirmed_at / 1000, tz=timezone.utc)
-            if payload.ote_confirmed_at is not None
-            else None
-        )
         with transaction(self.database_url) as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
@@ -1225,8 +1244,8 @@ class EdgeRepository:
                         rr_qualified_at, rr_source, rr_reference_price, setup_rr,
                         event_price, chart_timeframe, range_timeframe, message,
                         entry_id, entry_attempt, entry_source, confirmation_method,
-                        entry_zone_top, entry_zone_bottom, ote_top, ote_bottom, ote_confirmed_at,
-                        range_low, range_high, range_third, ote_required, minimum_grade,
+                        entry_zone_top, entry_zone_bottom,
+                        range_low, range_high, range_third, minimum_grade,
                         grade_at_touch, grade_at_confirmation,
                         entry_touched_at, entry_confirmed_at,
                         entry_price, stop_price, entry_rr,
@@ -1247,9 +1266,9 @@ class EdgeRepository:
                         %(rr_qualified_at)s, %(rr_source)s, %(rr_reference_price)s, %(setup_rr)s,
                         %(event_price)s, %(chart_timeframe)s, %(range_timeframe)s, %(message)s,
                         %(entry_id)s, %(entry_attempt)s, %(entry_source)s, %(confirmation_method)s,
-                        %(entry_zone_top)s, %(entry_zone_bottom)s, %(ote_top)s, %(ote_bottom)s,
-                        %(ote_confirmed_at)s, %(range_low)s, %(range_high)s, %(range_third)s,
-                        %(ote_required)s, %(minimum_grade)s, %(grade_at_touch)s,
+                        %(entry_zone_top)s, %(entry_zone_bottom)s,
+                        %(range_low)s, %(range_high)s, %(range_third)s,
+                        %(minimum_grade)s, %(grade_at_touch)s,
                         %(grade_at_confirmation)s, %(entry_touched_at)s, %(entry_confirmed_at)s,
                         %(entry_price)s, %(stop_price)s, %(entry_rr)s,
                         %(mrz_context_id)s, %(exit_ladder_available)s, %(frozen_exit_ladder)s,
@@ -1275,7 +1294,6 @@ class EdgeRepository:
                         "rr_qualified_at": rr_qualified_at,
                         "entry_touched_at": entry_touched_at,
                         "entry_confirmed_at": entry_confirmed_at,
-                        "ote_confirmed_at": ote_confirmed_at,
                         "best_level_pre_terminal_at": (
                             datetime.fromtimestamp(
                                 payload.best_level_pre_terminal_at / 1000,
@@ -1389,7 +1407,6 @@ class EdgeRepository:
                         received_at=received_at,
                         entry_touched_at=entry_touched_at,
                         entry_confirmed_at=entry_confirmed_at,
-                        ote_confirmed_at=ote_confirmed_at,
                     )
                     return TradeDeskLifecycleIngestionOutcome(
                         duplicate=False,
@@ -1461,7 +1478,6 @@ class EdgeRepository:
                     received_at=received_at,
                     entry_touched_at=entry_touched_at,
                     entry_confirmed_at=entry_confirmed_at,
-                    ote_confirmed_at=ote_confirmed_at,
                 )
                 conflicts = tuple(rr_conflicts)
                 if conflicts:
@@ -1489,7 +1505,6 @@ class EdgeRepository:
         received_at: datetime,
         entry_touched_at: datetime | None,
         entry_confirmed_at: datetime | None,
-        ote_confirmed_at: datetime | None,
     ) -> None:
         if payload.event_type not in {
             "ENTRY_TOUCHED",
@@ -1513,9 +1528,7 @@ class EdgeRepository:
                 INSERT INTO tradedesk_entry_attempts (
                     entry_id, setup_id, attempt_no, status, source,
                     confirmation_method, zone_top, zone_bottom,
-                    ote_top, ote_bottom, ote_confirmed_at,
                     range_low, range_high, range_third,
-                    ote_required,
                     minimum_grade, grade_at_touch, grade_at_confirmation,
                     touched_at, confirmed_at, entry_price, stop_price,
                     target_price, entry_rr, last_event_at, last_received_at
@@ -1523,7 +1536,7 @@ class EdgeRepository:
                 VALUES (
                     %s, %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s
                 )
                 """,
                 (
@@ -1535,13 +1548,9 @@ class EdgeRepository:
                     payload.confirmation_method,
                     payload.entry_zone_top,
                     payload.entry_zone_bottom,
-                    payload.ote_top,
-                    payload.ote_bottom,
-                    ote_confirmed_at,
                     payload.range_low,
                     payload.range_high,
                     payload.range_third,
-                    payload.ote_required,
                     payload.minimum_grade,
                     payload.grade_at_touch,
                     payload.grade_at_confirmation,
@@ -2099,6 +2108,7 @@ class EdgeRepository:
         normalized = normalize_symbol(symbol)
         with transaction(self.database_url) as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                epoch = writer_epoch(cursor, normalized)
                 cursor.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (normalized,),
@@ -2267,7 +2277,8 @@ class EdgeRepository:
                         promoted_at,
                     ),
                 )
-                promoted_activation = promoted_active_from_row(cursor.fetchone())
+                promotion = cursor.fetchone()
+                promoted_activation = promoted_active_from_row(promotion)
                 if promoted_activation is None:
                     raise RuntimeError("persisted promotion did not produce authority")
                 symbol_observations = tuple(
@@ -2280,6 +2291,9 @@ class EdgeRepository:
                 if replay.active_mrz is None:
                     raise RuntimeError("operator promotion replay produced no authority")
                 self._replace_derived_state(cursor, replay)
+                if epoch:
+                    capture = open_capture(cursor, epoch, "promotion", promotion_key)
+                    capture_revision(cursor, capture, normalized, symbol_observations, replay, promotion)
                 cursor.execute(
                     """
                     UPDATE current_production_near_miss_episodes
@@ -2457,6 +2471,7 @@ class EdgeRepository:
         symbol: str,
         trigger_event_id: str,
         was_active: bool,
+        historical_recovery: bool = False,
     ) -> None:
         cursor.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
@@ -2466,9 +2481,11 @@ class EdgeRepository:
             """
             SELECT * FROM observations
             WHERE schema_version = '4.3'
+              AND (NOT %s OR symbol = %s)
             ORDER BY symbol ASC, route ASC,
                      observed_at ASC, received_at ASC, id ASC
-            """
+            """,
+            (historical_recovery, symbol),
         )
         observations = tuple(
             observation_from_row(row) for row in cursor.fetchall()
@@ -2506,8 +2523,10 @@ class EdgeRepository:
             """
             SELECT * FROM current_production_near_miss_episodes
             WHERE ended_at IS NULL
+              AND (NOT %s OR symbol = %s)
             FOR UPDATE
-            """
+            """,
+            (historical_recovery, symbol),
         )
         open_by_history = {
             (str(row["symbol"]), str(row["route_owner"])): row
@@ -2665,7 +2684,7 @@ class EdgeRepository:
                     int(source["candidate_observation_count"]),
                     Json(list(source["supporting_observation_ids"])),
                     source["candidate_timestamp"],
-                    deliverable,
+                    deliverable and not historical_recovery,
                     candidate["candidate_identity"],
                     candidate["candidate_event_id"],
                     Decimal(str(candidate["candidate_lower_boundary"])),
@@ -2831,9 +2850,10 @@ class EdgeRepository:
         finally:
             connection.close()
 
-    def symbol_inspection_history(self, symbol: str) -> dict[str, Any]:
+    def symbol_inspection_history(self, symbol: str, *, as_known_at: datetime | None = None) -> dict[str, Any]:
         """Return canonical migrations and the recorded candidate at each Near Miss episode."""
         normalized = normalize_symbol(symbol)
+        params = {"symbol": normalized, "cutoff": as_known_at}
         connection = connect(self.database_url)
         try:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
@@ -2855,14 +2875,17 @@ class EdgeRepository:
                         WHERE activation_event.symbol = migration.symbol
                           AND activation_event.event_type = 'MRZ_ACTIVATED'
                           AND activation_event.sequence < migration.sequence
+                          AND (%(cutoff)s::timestamptz IS NULL OR activation_event.created_at <= %(cutoff)s)
                         ORDER BY activation_event.sequence DESC
                         LIMIT 1
                     ) AS activation ON TRUE
-                    WHERE migration.symbol = %s
+                    WHERE migration.symbol = %(symbol)s
                       AND migration.event_type = 'MRZ_MIGRATED'
+                      AND (%(cutoff)s::timestamptz IS NULL OR
+                           (migration.occurred_at <= %(cutoff)s AND migration.created_at <= %(cutoff)s))
                     ORDER BY migration.sequence ASC
                     """,
-                    (normalized,),
+                    params,
                 )
                 migrations = [
                     {
@@ -2898,15 +2921,18 @@ class EdgeRepository:
                         WHERE activation_event.symbol = event.symbol
                           AND activation_event.event_type = 'MRZ_ACTIVATED'
                           AND activation_event.sequence <= event.sequence
+                          AND (%(cutoff)s::timestamptz IS NULL OR activation_event.created_at <= %(cutoff)s)
                         ORDER BY activation_event.sequence DESC
                         LIMIT 1
                     ) AS activation ON TRUE
-                    WHERE event.symbol = %s
+                    WHERE event.symbol = %(symbol)s
                       AND event.event_type IN ('MRZ_ACTIVATED', 'MRZ_MIGRATED')
+                      AND (%(cutoff)s::timestamptz IS NULL OR
+                           (event.occurred_at <= %(cutoff)s AND event.created_at <= %(cutoff)s))
                     ORDER BY event.occurred_at ASC, event.created_at ASC,
                              event.sequence ASC
                     """,
-                    (normalized,),
+                    params,
                 )
                 states = [
                     {
@@ -2926,23 +2952,42 @@ class EdgeRepository:
                 ]
                 cursor.execute(
                     """
-                    SELECT route_owner, candidate_lower, candidate_upper,
-                           minimum_required_allowance_pct, shortfall_percentage_points,
-                           candidate_timestamp
-                    FROM current_production_near_miss_episodes
-                    WHERE symbol = %s
-                    ORDER BY started_at DESC, id DESC
+                    SELECT episode.episode_key, episode.source_trigger_event_id,
+                           episode.candidate_identity, episode.candidate_midpoint,
+                           episode.started_at, episode.route_owner,
+                           episode.candidate_lower, episode.candidate_upper,
+                           episode.minimum_required_allowance_pct, episode.shortfall_percentage_points,
+                           episode.candidate_timestamp, episode.structural_location,
+                           CASE WHEN %(cutoff)s::timestamptz IS NULL OR episode.ended_at <= %(cutoff)s
+                                THEN episode.ended_at END AS ended_at,
+                           episode.canonical_snapshot_reliable,
+                           (source.symbol = episode.symbol AND source.route = episode.route_owner
+                             AND source.observed_at = episode.candidate_timestamp) AS formation_source_matches
+                    FROM current_production_near_miss_episodes AS episode
+                    LEFT JOIN observations AS source ON source.event_id = episode.source_trigger_event_id
+                    WHERE episode.symbol = %(symbol)s
+                      AND (%(cutoff)s::timestamptz IS NULL OR episode.started_at <= %(cutoff)s)
+                    ORDER BY episode.started_at DESC, episode.id DESC
                     """,
-                    (normalized,),
+                    params,
                 )
                 near_misses = [
                     {
+                        "episode_key": row["episode_key"],
+                        "source_event_id": row["source_trigger_event_id"],
+                        "started_at": iso(row["started_at"]),
                         "route": row["route_owner"],
+                        "candidate_midpoint": decimal_text(row["candidate_midpoint"]),
                         "candidate_lower": decimal_text(row["candidate_lower"]),
                         "candidate_upper": decimal_text(row["candidate_upper"]),
                         "deviation_pct": decimal_text(row["minimum_required_allowance_pct"]),
                         "shortfall_pp": decimal_text(row["shortfall_percentage_points"]),
                         "observed_at": iso(row["candidate_timestamp"]),
+                        "candidate_identity": row["candidate_identity"],
+                        "structural_location": row["structural_location"],
+                        "ended_at": iso(row["ended_at"]),
+                        "canonical_snapshot_reliable": row["canonical_snapshot_reliable"],
+                        "formation_source_matches": bool(row["formation_source_matches"]),
                     }
                     for row in cursor.fetchall()
                 ]
@@ -2954,10 +2999,12 @@ class EdgeRepository:
                            supporting_event_keys, event_time, first_known_time,
                            confirmation_time, detector_version, live_eligible
                     FROM structural_developments
-                    WHERE symbol = %s
+                    WHERE symbol = %(symbol)s
+                      AND (%(cutoff)s::timestamptz IS NULL OR
+                           (event_time <= %(cutoff)s AND first_known_time <= %(cutoff)s))
                     ORDER BY first_known_time ASC, id ASC
                     """,
-                    (normalized,),
+                    params,
                 )
                 developments = [
                     {
@@ -3610,7 +3657,7 @@ class EdgeRepository:
                 cursor.execute(
                     """
                     SELECT
-                        event_key, sequence, event_type, symbol, occurred_at,
+                        event_key, sequence, event_type, symbol, occurred_at, created_at,
                         trigger_event_id, previous_route_owner, route_owner,
                         old_core_mrz_lower, old_core_mrz_upper,
                         new_core_mrz_lower, new_core_mrz_upper,
@@ -3938,6 +3985,8 @@ class EdgeRepository:
         group_id: int,
         name: str,
         members: Sequence[str],
+        *,
+        expected_updated_at: datetime | None = None,
     ) -> dict[str, Any] | None:
         canonical_members = normalize_saved_group_members(members)
         try:
@@ -3949,12 +3998,16 @@ class EdgeRepository:
                         SET name = %s,
                             member_symbols = %s,
                             updated_at = clock_timestamp()
-                        WHERE id = %s
+                        WHERE id = %s AND (%s::timestamptz IS NULL OR updated_at = %s::timestamptz)
                         RETURNING id, name, member_symbols, created_at, updated_at
                         """,
-                        (name, canonical_members, group_id),
+                        (name, canonical_members, group_id, expected_updated_at, expected_updated_at),
                     )
                     row = cursor.fetchone()
+                    if row is None and expected_updated_at is not None:
+                        cursor.execute("SELECT 1 FROM saved_symbol_groups WHERE id = %s", (group_id,))
+                        if cursor.fetchone():
+                            raise SavedGroupRevisionConflict("This group changed while it was open. Reopen the editor to refresh it.")
                     return saved_group_payload(row) if row else None
         except errors.UniqueViolation as exc:
             raise SavedGroupNameConflict("group name already exists") from exc

@@ -75,4 +75,10 @@ assert.equal(
   "migration docking preserves the viewport and selected canonical state",
 );
 
+const checkpoint = "08dfd61d-fe91-44ce-9b15-eb23a7a770e1:3";
+for (const feature of ["opportunity-map", "migration-path"]) {
+  const url = new URL(docking.dockUrl(feature, { symbol: "XCUUSD", checkpoint }), "https://edge.example");
+  assert.equal(url.searchParams.get("checkpoint"), checkpoint);
+}
+
 console.log("Docking tests passed");

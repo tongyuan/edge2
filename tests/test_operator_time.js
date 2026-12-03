@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const {
   formatOperatorTimestampUtcMinus4,
+  formatOperatorDateUtcMinus4,
 } = require("../app/static/operator-time.js");
 
 const cases = [
@@ -24,8 +25,11 @@ for (const timezone of ["UTC", "Asia/Singapore", "America/Los_Angeles"]) {
     expected,
     `formatter must ignore system timezone ${timezone}`,
   );
+  assert.equal(formatOperatorDateUtcMinus4(input, false), "20 Aug");
+  assert.equal(formatOperatorDateUtcMinus4("2027-01-01T01:05:00Z"), "31 Dec 2026");
 }
 
+assert.equal(formatOperatorDateUtcMinus4(null), null, "missing chart date");
 assert.equal(formatOperatorTimestampUtcMinus4(null), null, "missing timestamp");
 assert.equal(formatOperatorTimestampUtcMinus4("not-a-timestamp"), null, "invalid timestamp");
 

@@ -1,6 +1,7 @@
 (function initializeEdgeNotifications(globalObject) {
   const REQUESTED_STORAGE_KEY = "edgeMRZNotificationsRequested";
   const SYMBOL_PATTERN = /^[A-Z0-9][A-Z0-9:._-]{0,39}$/;
+  const UUID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
   const CANDIDATE_PATTERN = /^[a-f0-9]{64}$/;
   const OPERATOR_CARD_SECTIONS = new Set([
     "active-mrz",
@@ -34,10 +35,10 @@
     };
   }
 
-  function safeNotificationPath(candidate, origin = globalObject.location?.origin) {
+  function safeNotificationPath(candidate, origin = globalObject.location?.origin, requireMss = false, requireStdev = false) {
     try {
       const parsed = new URL(typeof candidate === "string" ? candidate : "/", origin);
-      if (parsed.origin !== origin) return "/";
+      if (parsed.origin !== origin || ((requireMss || requireStdev) && parsed.pathname !== "/mrz/symbols")) return "/";
       const symbol = parsed.searchParams.get("symbol");
       if (!symbol || !SYMBOL_PATTERN.test(symbol)) return "/";
       if (parsed.pathname === "/mrz/watchlists") {
@@ -47,6 +48,31 @@
       }
       if (parsed.pathname === "/") return `/?symbol=${encodeURIComponent(symbol)}`;
       if (parsed.pathname === "/mrz/symbols") {
+        const event = parsed.searchParams.get("event");
+        const kind = parsed.searchParams.get("event_kind");
+        if (requireStdev || kind === "STDEV_OBSERVATION" || event?.startsWith("stdev:")) {
+          const at = parsed.searchParams.get("as_known_at") || "";
+          const instrument = parsed.searchParams.get("instrument_id");
+          if (requireMss || kind !== "STDEV_OBSERVATION" || !/^stdev:[^\u0000-\u001f\u007f]{1,160}$/.test(event || "")
+            || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(at)
+            || !Number.isFinite(Date.parse(at)) || (instrument && !UUID_PATTERN.test(instrument))) return "/";
+          const params = new URLSearchParams({ symbol, tab: "map", event, event_kind: kind, as_known_at: at });
+          if (instrument) params.set("instrument_id", instrument);
+          return `/mrz/symbols?${params}`;
+        }
+        if (requireMss || event?.startsWith("mss:") || ["BULLISH_MSS", "BEARISH_MSS"].includes(kind)) {
+          const checkpoint = parsed.searchParams.get("checkpoint") || "";
+          const instrument = parsed.searchParams.get("instrument_id") || "";
+          const [epoch, publication, extra] = checkpoint.split(":");
+          if (!event?.startsWith("mss:") || !UUID_PATTERN.test(event.slice(4))
+            || !["BULLISH_MSS", "BEARISH_MSS"].includes(kind)
+            || !UUID_PATTERN.test(epoch) || !/^[1-9][0-9]*$/.test(publication || "")
+            || extra !== undefined || !UUID_PATTERN.test(instrument)) return "/";
+          const params = new URLSearchParams({
+            symbol, tab: "map", event, event_kind: kind, checkpoint, instrument_id: instrument,
+          });
+          return `/mrz/symbols?${params}`;
+        }
         return `/mrz/symbols?symbol=${encodeURIComponent(symbol)}`;
       }
       if (parsed.pathname === "/mrz/pressure") return `/mrz/events?symbol=${encodeURIComponent(symbol)}`;
@@ -71,6 +97,36 @@
     } catch {
       return "/";
     }
+  }
+
+  function inboxDestination(item, docked) {
+    const fallback = safeNotificationPath(item.destination, undefined, item.event_type === "MSS", item.event_type === "STDEV");
+    const ui = globalObject.edgeInterface;
+    if (!ui || !SYMBOL_PATTERN.test(item.symbol || "")) return fallback;
+    let origin = !docked && ui.currentPath();
+    if (docked && ["MSS", "STDEV"].includes(item.event_type)) {
+      try {
+        origin = ui.relativePath(globalObject.opener?.location.href);
+      } catch { /* A dock without a same-origin opener returns to Group Radar. */ }
+      origin ||= "/mrz/watchlists?group=all&window=24H";
+    }
+    const returnUrl = origin && ui.updatePath(origin, { inbox: "open", inbox_item: item.id });
+    if (item.event_type === "STDEV") {
+      return returnUrl && fallback !== "/" ? ui.updatePath(fallback, { return: returnUrl }) : fallback;
+    }
+    const reference = ui.relativePath(item.canonical_evidence_ref);
+    const scoped = reference && new URL(reference, globalObject.location.origin);
+    if (scoped?.pathname === "/mrz/symbols" && scoped.searchParams.get("symbol") === item.symbol) {
+      return ui.updatePath(reference, { return: returnUrl || null });
+    }
+    if (["MRZ_ACTIVATED", "MRZ_MIGRATED", "MRZ_NEAR_MISS"].includes(item.event_type)) {
+      return ui.symbolPath(item.symbol, {
+        returnUrl, tab: "map", event_kind: item.event_type,
+        event: item.event_type === "MRZ_NEAR_MISS" ? item.candidate_identity : item.source_event_key,
+        checkpoint: null, as_known_at: null,
+      });
+    }
+    return returnUrl && ui.relativePath(fallback) ? ui.updatePath(fallback, { return: returnUrl }) : fallback;
   }
 
   function formatNotificationTimestamp(value, formatter = null) {
@@ -103,7 +159,7 @@
     vapidPublicKey,
   }) {
     const registration = await navigatorObject.serviceWorker.register(
-      "/service-worker.js?v=structural-development-20261123",
+      "/service-worker.js?v=stdev-notifications-20261203",
       { scope: "/" },
     );
     const permission = notificationObject.permission === "granted"
@@ -243,6 +299,20 @@
         } catch {
           this.showInboxError();
         }
+        const params = new URLSearchParams(globalObject.location?.search);
+        if (!this.docked && params.get("inbox") === "open" && this.inboxDialog) {
+          if (!this.inboxDialog.open) this.inboxDialog.showModal();
+          Array.from(this.inboxList.querySelectorAll("[data-inbox-item]")).find(
+            (link) => link.dataset.inboxItem === params.get("inbox_item"),
+          )?.focus();
+        }
+        this.inboxDialog?.addEventListener?.("close", () => {
+          const ui = globalObject.edgeInterface;
+          const path = ui?.currentPath();
+          if (path && new URLSearchParams(globalObject.location.search).has("inbox")) {
+            ui.visit(ui.updatePath(path, { inbox: null, inbox_item: null }), { replace: true });
+          }
+        });
       }
       if (this.docked) {
         try {
@@ -448,12 +518,41 @@
       eventName.textContent = `${item.event_name || "EDGE Notification"}${reviewStatus ? ` · ${reviewStatus}` : ""}`;
       const body = document.createElement("p");
       body.className = "notification-inbox-item-body";
-      body.textContent = item.body || "An EDGE event occurred.";
+      if (item.event_type === "STDEV") {
+        eventName.classList.add("stdev-inbox-name");
+        eventName.textContent = "STDEV · ";
+        const route = document.createElement("span");
+        route.className = `stdev-route-${item.route}`;
+        route.textContent = item.route;
+        eventName.append(route);
+        body.classList.add("stdev-inbox-details");
+        for (const [tf, label] of [["D", "Daily"], ["W", "Weekly"]]) {
+          const tag = item.timeframes[tf];
+          const line = document.createElement("span");
+          if (tag.matches) line.className = `stdev-route-${item.route}`;
+          line.textContent = `${label}: ${tag.label}`;
+          body.append(line);
+        }
+        const price = document.createElement("span");
+        price.textContent = `Observation price: ${item.observation_price}`;
+        body.append(price);
+      } else if (item.event_type === "MSS") {
+        eventName.classList.add(item.opportunity === "SELL" ? "mss-bearish" : "mss-bullish");
+        body.textContent = [
+          `Broken ${item.broken_pivot} · ${item.broken_pivot_price}`,
+          `Opportunity: ${item.opportunity}`,
+          item.ipda_location && `IPDA Location: ${item.ipda_location}`,
+        ].filter(Boolean).join("\n");
+        body.classList.add("mss-details");
+      } else {
+        body.textContent = item.body || "An EDGE event occurred.";
+      }
       const actions = document.createElement("div");
       actions.className = "notification-inbox-item-actions";
       const open = document.createElement("a");
-      const destination = safeNotificationPath(item.destination);
+      const destination = inboxDestination(item, this.docked);
       open.href = destination;
+      open.dataset.inboxItem = String(item.id);
       open.textContent = "Open context";
       open.addEventListener("click", (event) => {
         event.preventDefault();

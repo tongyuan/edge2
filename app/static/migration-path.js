@@ -16,9 +16,18 @@
       .sort((a, b) => a.time - b.time || a.sequence - b.sequence || String(a.event_key).localeCompare(String(b.event_key)));
   }
 
-  function dateLabel(value) { return new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" }).format(new Date(value)); }
+  function dateLabel(value) { return globalObject.formatOperatorDateUtcMinus4?.(value) || "—"; }
   function countLabel(count) { return `${count} migration${count === 1 ? "" : "s"}`; }
   function byId(id) { return document.querySelector(id); }
+  function sequenceWindow(records, intelligence) {
+    const wanted = new Set((intelligence?.recent_sequence_details || []).map((item) => item.development_id));
+    const pivots = [...(intelligence?.pivots || []), intelligence?.latest_development].filter(Boolean);
+    const keys = new Set(pivots.filter((item) => wanted.has(item.development_id)).map((item) => item.pivot_event_key));
+    const first = records.findIndex((item) => keys.has(item.event_key));
+    const start = first < 0 ? latestWindowStart(records.length) : first;
+    return { start, size: Math.max(1, records.length - start) };
+  }
+
   function canHidePath(chartOnly) { return !chartOnly; }
   function dismissDetail() { const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = true; }
 
@@ -83,7 +92,7 @@
     const latest = record === model.records.at(-1); const range = `${formatMigrationPrice(record.lower)} – ${formatMigrationPrice(record.upper)}`; const hasPrevious = Number.isFinite(Number(record.from_lower)) && Number.isFinite(Number(record.from_upper)); const previous = hasPrevious ? `${formatMigrationPrice(record.from_lower)} – ${formatMigrationPrice(record.from_upper)}` : "—";
     target.replaceChildren(); const heading = document.createElement("strong"); heading.textContent = `#${record.sequence}${latest ? " (Latest)" : ""}`;
     const pivot = structuralPivot(record);
-    const rows = [["State", record.event_type === "MRZ_ACTIVATED" ? "Activation" : "Migration"], ["MRZ Range", range], ["Midpoint", formatMigrationPrice(record.midpoint)], ["Route", record.route || "—"], ["Observed At", model.exactTime(record.observed_at)], ["First Known", record.first_known_at ? model.exactTime(record.first_known_at) : "Unavailable"], ["Canonical Reference", record.canonical_evidence_ref || record.event_key || "Unavailable"]];
+    const rows = [["State", record.event_type === "MRZ_ACTIVATED" ? "Activation" : "Migration"], ["MRZ Range", range], ["Midpoint", formatMigrationPrice(record.midpoint)], ["Route", record.route || "—"], ["Observed At", model.exactTime(record.observed_at)], record.publication_no ? ["Publication checkpoint", `#${record.publication_no} · ${record.verification}`] : ["First Known", record.first_known_at ? model.exactTime(record.first_known_at) : "Unavailable"], ["Canonical Reference", record.evidence_id || record.canonical_evidence_ref || record.event_key || "Unavailable"]];
     if (pivot) rows.splice(2, 0, ["Structural Pivot", `${pivot.type} · ${pivot.maturity}`]);
     if (model.selectedDevelopment?.pivot_event_key === record.event_key) {
       const evidence = model.selectedDevelopment.supporting_event_keys || [];
@@ -97,7 +106,7 @@
     const candidates = [...(model.intelligence?.pivots || [])];
     if (model.intelligence?.latest_development) candidates.push(model.intelligence.latest_development);
     if (model.selectedDevelopment) candidates.push(model.selectedDevelopment);
-    return candidates.find((item) => item.pivot_event_key === record.event_key || Number(item.migration_sequence) === Number(record.sequence)) || null;
+    return candidates.find((item) => item.pivot_event_key === record.event_key) || null;
   }
 
   function renderWindowControls() {
@@ -107,7 +116,98 @@
     if (summary) summary.textContent = records.length ? `States #${records[0].sequence}–#${records.at(-1).sequence} · ${records.length} of ${model.records.length}` : "No verified migration states";
   }
 
-  function hitAt(x, y) { return model.hits.find((item) => x >= item.left && x <= item.right && y >= item.top && y <= item.bottom) || null; }
+  function hitAt(x, y, cycle = false) {
+    const points = model.hits.filter((item) => Math.hypot(x - item.x, y - item.y) <= 10);
+    const choices = points.length ? points : model.hits.filter((item) => x >= item.left && x <= item.right && y >= item.top && y <= item.bottom);
+    if (!choices.length) return null;
+    const closest = Math.min(...choices.map((item) => Math.hypot(x - item.x, y - item.y)));
+    const matches = choices.filter((item) => Math.hypot(x - item.x, y - item.y) <= closest + 2);
+    const selected = cycle ? matches.findIndex((item) => item.record === model.selected) : -1;
+    return matches[(selected + 1) % matches.length];
+  }
+
+  function renderTiedStates(records) {
+    const target = byId("#migrationTiedStates");
+    if (!target) return;
+    const times = new Map();
+    for (const record of records) times.set(record.time, (times.get(record.time) || 0) + 1);
+    const tied = records.filter((record) => times.get(record.time) > 1);
+    target.hidden = !tied.length;
+    target.replaceChildren(...tied.map((record) => {
+      const control = document.createElement("button");
+      control.className = "quiet-button"; control.type = "button";
+      control.textContent = `#${record.sequence}`;
+      control.title = model.exactTime(record.observed_at);
+      control.setAttribute("aria-label", `State ${record.sequence} · ${control.title}`);
+      control.setAttribute("aria-pressed", String(record === model.selected));
+      control.addEventListener("click", () => {
+        selectRecord(record);
+        target.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+      });
+      return control;
+    }));
+  }
+
+  function mssPresentation(event) {
+    return event.direction === "SELL"
+      ? { color: "#ff727d", label: "Bearish MSS" }
+      : { color: "#31ebbc", label: "Bullish MSS" };
+  }
+
+  function mssGeometry(event, records, visible, x, y, plot) {
+    if (!event) return null;
+    const find = (key) => records.find((record) => record.event_key === key);
+    const reference = find(event.brokenStateKey);
+    const trigger = find(event.stateKey);
+    const prior = find(event.previousStateKey);
+    const price = event.broken_reference?.midpoint;
+    const referenceX = reference && x(reference);
+    const referenceY = y(price);
+    const isVisible = (record) => record && visible.includes(record);
+    const inside = (yy) => yy >= plot.top && yy <= plot.bottom;
+    return {
+      referenceLine: reference && price != null && referenceX < plot.right && inside(referenceY)
+        ? { start: Math.max(plot.left, referenceX), y: referenceY, price } : null,
+      broken: isVisible(reference) && inside(referenceY) ? { x: referenceX, y: referenceY } : null,
+      leg: prior && trigger && prior.chainId === trigger.chainId
+        ? { from: { x: x(prior), y: y(prior.midpoint) }, to: { x: x(trigger), y: y(trigger.midpoint) } } : null,
+      trigger: isVisible(trigger) && inside(y(trigger.midpoint)) ? { x: x(trigger), y: y(trigger.midpoint) } : null,
+    };
+  }
+
+  function drawMssCallout(context, point, event, plot, positions, referenceY) {
+    const { color, label } = mssPresentation(event);
+    context.font = "600 12px system-ui";
+    const width = Math.ceil(context.measureText(label).width) + 18;
+    const height = 24;
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+    const candidates = [
+      [point.x - width - 14, point.y - height - 12], [point.x + 14, point.y - height - 12],
+      [point.x - width - 14, point.y + 12], [point.x + 14, point.y + 12],
+      [point.x - width / 2, point.y - height - 16], [point.x - width / 2, point.y + 16],
+    ].map(([x, y]) => ({ x: clamp(x, plot.left + 3, plot.right - width - 3),
+      y: clamp(y, plot.top + 3, plot.bottom - height - 3) }));
+    const score = (box) => positions.reduce((total, marker) => total
+      + (marker.cx >= box.x - 8 && marker.cx <= box.x + width + 8
+        && marker.cy >= box.y - 8 && marker.cy <= box.y + height + 8 ? 1 : 0), 0)
+      + (referenceY >= box.y && referenceY <= box.y + height ? 1 : 0);
+    const box = candidates.reduce((best, option) => score(option) < score(best) ? option : best);
+    context.strokeStyle = color;
+    context.lineWidth = 1;
+    context.beginPath();
+    context.moveTo(point.x, point.y);
+    context.lineTo(clamp(point.x, box.x, box.x + width), clamp(point.y, box.y, box.y + height));
+    context.stroke();
+    context.fillStyle = "#101d28";
+    context.beginPath();
+    context.roundRect(box.x, box.y, width, height, 6);
+    context.fill();
+    context.stroke();
+    context.textAlign = "left";
+    context.fillStyle = color;
+    context.fillText(label, box.x + 9, box.y + height / 2);
+    return { middle: box.x + width / 2, top: box.y + height / 2, half: width / 2, halfHeight: height / 2 };
+  }
 
   function draw() {
     const records = visibleRecords();
@@ -115,6 +215,10 @@
     const canvas = byId("#migrationPathCanvas"); const host = byId("#migrationChartScroll"); if (!canvas || !host) return;
     renderWindowControls();
     canvas.dataset.priceZoom = String(model.priceZoom);
+    canvas.dataset.selectedState = model.selected?.event_key || "";
+    canvas.dataset.brokenState = model.activeMss?.brokenStateKey || "";
+    canvas.dataset.visibleStates = records.map((record) => record.sequence).join(",");
+    renderTiedStates(records);
     canvas.dataset.windowStart = String(model.windowStart);
     canvas.dataset.windowSize = String(model.windowSize);
     const panel = byId("#migrationPathPanel"); const expanded = panel?.classList.contains("chart-maximized") || globalObject.document.body?.dataset.chartOnly === "migration-path";
@@ -127,10 +231,28 @@
     const widestTick = Math.max(0, ...formattedTicks.map((label) => context.measureText(label).width));
     const pad = { left: Math.ceil(widestTick) + 18, right: 26, top: 38, bottom: 48 }; const width = cssWidth - pad.left - pad.right; const height = cssHeight - pad.top - pad.bottom;
     const firstTime = records[0].time; const lastTime = records.at(-1).time; const span = Math.max(1, lastTime - firstTime);
-    const x = (item) => lastTime === firstTime ? pad.left + (width / 2) : pad.left + ((item.time - firstTime) / span) * width;
+    const x = (item) => lastTime === firstTime
+      ? (item.time === firstTime ? pad.left + width / 2 : pad.left + ((item.time - firstTime) / span) * width)
+      : pad.left + ((item.time - firstTime) / span) * width;
     const y = (price) => pad.top + (1 - ((price - priceScale.minimum) / (priceScale.maximum - priceScale.minimum))) * height;
     priceScale.ticks.forEach((value, index) => { const yy = y(value); if (yy < pad.top - 1 || yy > pad.top + height + 1) return; context.strokeStyle = "rgba(35,53,70,.72)"; context.lineWidth = 1; context.beginPath(); context.moveTo(pad.left, yy); context.lineTo(cssWidth - pad.right, yy); context.stroke(); context.fillStyle = "#a9b7c6"; context.textAlign = "right"; context.fillText(formattedTicks[index], pad.left - 10, yy); });
     const positions = records.map((item) => ({ item, cx: x(item), cy: y(item.midpoint) }));
+    const activeMss = model.activeMss;
+    const plot = { left: pad.left, right: pad.left + width, top: pad.top, bottom: pad.top + height };
+    const overlay = mssGeometry(activeMss, model.records, records, x, y, plot);
+    const mssColor = activeMss && mssPresentation(activeMss).color;
+    delete canvas.dataset.brokenPivotPrice;
+    delete canvas.dataset.mssCallout;
+    delete canvas.dataset.mssReferenceStart;
+    delete canvas.dataset.mssReferenceEnd;
+    delete canvas.dataset.mssIncomingLeg;
+    canvas.dataset.activeMss = activeMss?.canonical_event_id || "";
+    function clipPlot() {
+      context.save();
+      context.beginPath();
+      context.rect(plot.left, plot.top, width, height);
+      context.clip();
+    }
 
     model.hits = [];
     positions.forEach((point, index) => {
@@ -138,33 +260,94 @@
       context.fillStyle = point.item === model.selected ? "rgba(123,104,238,.82)" : "rgba(105,91,207,.66)"; context.strokeStyle = point.item === model.selected ? "#a99cff" : "#7c70dc"; context.lineWidth = 1;
       if (validityKnown && bandEnd > point.cx) { context.fillRect(point.cx, top, bandEnd - point.cx, bandHeight); context.strokeRect(point.cx, top, bandEnd - point.cx, bandHeight); }
       else { context.beginPath(); context.moveTo(point.cx - 7, top); context.lineTo(point.cx + 7, top); context.stroke(); context.beginPath(); context.moveTo(point.cx - 7, bottom); context.lineTo(point.cx + 7, bottom); context.stroke(); }
-      model.hits.push({ record: point.item, left: Math.min(point.cx - 10, bandEnd), right: Math.max(point.cx + 10, bandEnd), top: Math.min(top, bottom) - 18, bottom: Math.max(top, bottom) + 18 });
+      model.hits.push({ record: point.item, x: point.cx, y: point.cy, left: Math.min(point.cx - 10, bandEnd), right: Math.max(point.cx + 10, bandEnd), top: Math.min(top, bottom) - 18, bottom: Math.max(top, bottom) + 18 });
     });
 
     context.setLineDash([7, 5]); context.strokeStyle = "#31e6b0"; context.lineWidth = 2;
     positions.forEach((point, index) => { const previous = positions[index - 1]; if (!previous || previous.item.chainId !== point.item.chainId) return; context.beginPath(); context.moveTo(previous.cx, previous.cy); context.lineTo(point.cx, point.cy); context.stroke(); });
     context.setLineDash([]);
-    positions.forEach((point) => { context.fillStyle = "#2be3aa"; context.beginPath(); context.arc(point.cx, point.cy, 6, 0, Math.PI * 2); context.fill(); if (point.item === model.selected) { context.strokeStyle = "#fff"; context.lineWidth = 2; context.beginPath(); context.arc(point.cx, point.cy, 9, 0, Math.PI * 2); context.stroke(); } });
-
+    if (overlay) {
+      clipPlot();
+      context.strokeStyle = mssColor;
+      if (overlay.referenceLine) {
+        const { start, y: levelY, price } = overlay.referenceLine;
+        canvas.dataset.brokenPivotPrice = price;
+        canvas.dataset.mssReferenceStart = String(start);
+        canvas.dataset.mssReferenceEnd = String(plot.right);
+        context.lineWidth = 1.5;
+        context.setLineDash([5, 4]);
+        context.beginPath();
+        context.moveTo(start, levelY);
+        context.lineTo(plot.right, levelY);
+        context.stroke();
+        context.setLineDash([]);
+      }
+      if (overlay.leg) {
+        const { from, to } = overlay.leg;
+        canvas.dataset.mssIncomingLeg = "true";
+        context.lineWidth = 3.5;
+        context.beginPath();
+        context.moveTo(from.x, from.y);
+        context.lineTo(to.x, to.y);
+        context.stroke();
+      }
+      context.restore();
+    }
+    positions.forEach((point) => {
+      context.fillStyle = "#2be3aa";
+      context.beginPath();
+      context.arc(point.cx, point.cy, 6, 0, Math.PI * 2);
+      context.fill();
+      const broken = point.item.event_key === activeMss?.brokenStateKey && overlay.broken;
+      if (point.item !== model.selected && !broken) return;
+      context.strokeStyle = activeMss ? mssColor : "#fff";
+      context.lineWidth = activeMss ? 2.5 : 2;
+      context.beginPath();
+      context.arc(point.cx, point.cy, 9, 0, Math.PI * 2);
+      context.stroke();
+    });
+    const labels = [];
+    if (overlay?.trigger) {
+      canvas.dataset.mssCallout = mssPresentation(activeMss).label;
+      clipPlot();
+      labels.push(drawMssCallout(context, overlay.trigger, activeMss, plot, positions, overlay.referenceLine?.y));
+      context.restore();
+    }
+    context.font = "12px system-ui";
     const xPositions = positions.map((point) => point.cx); const selectedIndex = positions.findIndex((point) => point.item === model.selected);
-    collisionAwareIndices(xPositions, 42, [positions.length - 1, selectedIndex]).forEach((index) => {
+    collisionAwareIndices(xPositions, 42, [positions.length - 1, selectedIndex, positions.findIndex((point) => point.item.event_key === activeMss?.brokenStateKey)]).forEach((index) => {
       const point = positions[index]; const pivot = structuralPivot(point.item);
-      context.fillStyle = point.item === model.selected || index === positions.length - 1 ? "#f4f8fb" : "#d3dde6"; context.textAlign = "center";
-      context.fillText(pivot ? `${pivot.type}${pivot.maturity === "developing" ? "…" : ""} · #${point.item.sequence}` : `#${point.item.sequence}`, point.cx, Math.max(15, y(point.item.upper) - 13));
+      const broken = point.item.event_key === activeMss?.brokenStateKey && overlay.broken ? activeMss.broken_reference.type : null;
+      const label = broken ? `Broken ${broken} · ${activeMss.broken_reference.midpoint}`
+        : pivot ? `${pivot.type}${pivot.maturity === "developing" ? "…" : ""} · #${point.item.sequence}` : `#${point.item.sequence}`;
+      const half = context.measureText(label).width / 2;
+      const middle = Math.max(half + 4, Math.min(cssWidth - half - 4, point.cx));
+      const preferred = Math.max(13, y(point.item.upper) - 13);
+      const overlapping = (top) => labels.some((placed) => Math.abs(top - placed.top) < (placed.halfHeight || 7) + 7
+        && Math.abs(middle - placed.middle) < half + placed.half + 5);
+      const verticallySpaced = [preferred, preferred - 16, preferred + 16, preferred - 32, preferred + 32]
+        .find((top) => top >= 12 && top <= cssHeight - 35 && !overlapping(top));
+      if (verticallySpaced === undefined) return;
+      labels.push({ top: verticallySpaced, middle, half });
+      context.fillStyle = broken ? mssColor : point.item === model.selected || index === positions.length - 1 ? "#f4f8fb" : "#d3dde6"; context.textAlign = "center";
+      context.fillText(label, middle, verticallySpaced);
     });
     collisionAwareIndices(xPositions, 88, [0, positions.length - 1]).forEach((index) => { const point = positions[index]; context.fillStyle = "#9aacbc"; context.textAlign = index === 0 ? "left" : index === positions.length - 1 ? "right" : "center"; context.fillText(dateLabel(point.item.observed_at).replace(/ \d{4}$/, ""), point.cx, cssHeight - 19); });
     context.strokeStyle = "#6f8293"; context.beginPath(); context.moveTo(pad.left, pad.top + height); context.lineTo(cssWidth - pad.right, pad.top + height); context.stroke();
   }
 
-  function selectRecord(record, { reveal = true } = {}) { if (!record) return; model.selected = record; renderDetail(record); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = !reveal; draw(); }
+  function selectRecord(record, { reveal = true } = {}) { if (!record) return; if (model.onSelection) { model.onSelection(record); return; } model.selected = record; renderDetail(record); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = !reveal; draw(); }
   function shiftWindow(direction) {
     const previousStart = model.windowStart; const step = Math.max(1, model.windowSize - 1);
     model.windowStart = clampWindowStart(model.records.length, model.windowStart + (direction * step), model.windowSize);
     if (model.windowStart === previousStart) return;
-    const records = visibleRecords(); selectRecord(direction < 0 ? records[0] : records.at(-1));
+    model.manualViewport = true;
+    if (model.onSelection) draw();
+    else { const records = visibleRecords(); selectRecord(direction < 0 ? records[0] : records.at(-1)); }
   }
   function zoom(direction) {
     if (!model.records.length) return;
+    model.manualViewport = true;
     if (model.records.length <= 3) {
       const nextPriceZoom = Math.max(-3, Math.min(3, model.priceZoom + (direction < 0 ? 1 : -1)));
       if (nextPriceZoom === model.priceZoom) return;
@@ -179,11 +362,12 @@
     draw();
   }
   function resetView() {
-    model.windowSize = Math.min(DEFAULT_WINDOW_SIZE, Math.max(1, model.records.length));
-    model.windowStart = latestWindowStart(model.records.length, model.windowSize);
+    model.manualViewport = false;
+    model.windowSize = model.initialWindow.size;
+    model.windowStart = model.initialWindow.start;
     model.priceZoom = 0;
-    model.selected = model.records.at(-1) || null;
-    if (model.selected) renderDetail(model.selected);
+    if (!model.onSelection) model.selected = model.records.at(-1) || null;
+    if (model.selected && !model.onSelection) renderDetail(model.selected);
     const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = true;
     draw();
   }
@@ -193,24 +377,47 @@
     if (button) { button.textContent = active ? "↙" : "⛶"; button.title = active ? "Restore chart" : "Maximize chart"; button.setAttribute("aria-label", button.title); button.setAttribute("aria-pressed", String(Boolean(active))); }
     globalObject.setTimeout(draw, 0);
   }
-  function show({ preserveViewport = false } = {}) { if (!model.migrationCount || !model.records.length) return; model.generated = true; if (!preserveViewport) model.windowStart = latestWindowStart(model.records.length, model.windowSize); model.selected ||= model.records.at(-1); byId("#migrationPathPanel").hidden = false; byId("#migrationGenerateButton").hidden = true; renderDetail(model.selected); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = true; renderWindowControls(); draw(); byId("#migrationPathPanel").scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }
+  function show({ preserveViewport = false, scroll = true, stateOnly = false } = {}) { if ((!model.migrationCount && !stateOnly) || !model.records.length) return; model.generated = true; if (!preserveViewport) model.windowStart = latestWindowStart(model.records.length, model.windowSize); if (!model.onSelection) model.selected ||= model.records.at(-1); byId("#migrationPathPanel").hidden = false; byId("#migrationGenerateButton").hidden = true; if (!model.onSelection) renderDetail(model.selected); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = true; renderWindowControls(); draw(); if (scroll) byId("#migrationPathPanel").scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }
   function hide() { if (!canHidePath(model.chartOnly)) return; model.generated = false; byId("#migrationPathPanel").hidden = true; if (model.records.length) byId("#migrationGenerateButton").hidden = false; }
 
-  function setData({ symbol, migrations = [], states = [], developments = [], formatPrice, exactTime }) {
+  function setData({ symbol, migrations = [], states = [], developments = [], formatPrice, exactTime, checkpoint, legacyTime, autoShow = false, intelligence, onSelection }) {
     const source = states.length ? states : migrations; const records = prepareMigrationRecords(source); const precision = migrationPricePrecision(records); const migrationCount = migrations.length;
-    const params = new URLSearchParams(globalObject.location.search); const requestedSize = Number(params.get("migration_size")); const requestedStart = Number(params.get("migration_start"));
+    const params = new URLSearchParams(globalObject.location.search); const requestedSize = Number(params.get("migration_size")); const requestedStart = params.has("migration_start") ? Number(params.get("migration_start")) : NaN;
     const chartOnly = params.get("chart_only") === "1";
-    const windowSize = Number.isFinite(requestedSize) && requestedSize > 0 ? Math.min(records.length || 1, Math.max(1, requestedSize)) : Math.min(DEFAULT_WINDOW_SIZE, Math.max(1, records.length));
-    let windowStart = Number.isFinite(requestedStart) ? clampWindowStart(records.length, requestedStart, windowSize) : (Number.isFinite(requestedSize) && requestedSize > 0 ? latestWindowStart(records.length, windowSize) : latestWindowStart(records.length));
-    const requestedDevelopmentId = params.get("development");
-    const selectedDevelopment = developments.find((item) => String(item.id) === requestedDevelopmentId) || null;
+    const initialWindow = onSelection ? sequenceWindow(records, intelligence)
+      : { start: latestWindowStart(records.length), size: Math.min(DEFAULT_WINDOW_SIZE, Math.max(1, records.length)) };
+    const preserve = onSelection && model.onSelection === onSelection && model.symbol === symbol;
+    const keepViewport = Boolean(preserve && model.manualViewport);
+    const windowSize = keepViewport ? Math.max(1, Math.min(model.windowSize, records.length))
+      : chartOnly && requestedSize > 0 ? Math.min(records.length || 1, requestedSize) : initialWindow.size;
+    let windowStart = chartOnly && Number.isFinite(requestedStart)
+      ? clampWindowStart(records.length, requestedStart, windowSize) : initialWindow.start;
+    if (keepViewport) {
+      const prior = records.findIndex((record) => record.event_key === model.records[model.windowStart]?.event_key);
+      windowStart = prior >= 0 ? clampWindowStart(records.length, prior, windowSize) : latestWindowStart(records.length, windowSize);
+    }
+    const selectedDevelopment = developments.find((item) => String(item.id) === params.get("development")) || null;
     const requestedEvent = params.get("migration_event") || selectedDevelopment?.pivot_event_key;
-    const selected = records.find((record) => record.event_key === requestedEvent) || records.at(-1) || null;
-    const selectedIndex = records.findIndex((record) => record === selected);
-    if (!Number.isFinite(requestedStart) && selectedIndex >= 0) windowStart = clampWindowStart(records.length, selectedIndex - Math.floor(windowSize / 2), windowSize);
-    model = { ...model, symbol, records, developments, selectedDevelopment, migrationCount, generated: false, selected, hits: [], windowStart, windowSize, formatPrice, exactTime, priceFormatter: new Intl.NumberFormat("en-US", { minimumFractionDigits: precision, maximumFractionDigits: precision }), pointers: new Map(), pinchDistance: 0, suppressClick: false, chartOnly, priceZoom: 0 };
+    const selected = onSelection ? null : records.find((record) => record.event_key === requestedEvent) || records.at(-1) || null;
+    if (!onSelection && requestedEvent && !Number.isFinite(requestedStart) && selected) {
+      windowStart = clampWindowStart(records.length, records.indexOf(selected) - Math.floor(windowSize / 2), windowSize);
+    }
+    const wasHidden = preserve && model.migrationCount && !model.generated;
+    const keepMaximized = preserve && byId("#migrationPathPanel").classList.contains("chart-maximized");
+    model = { ...model, symbol, records, developments, selectedDevelopment, migrationCount, generated: false,
+      selected, hits: [], windowStart, windowSize, initialWindow, formatPrice, exactTime, chartOnly, intelligence,
+      onSelection,
+      activeMss: null, manualViewport: keepViewport, priceZoom: preserve ? model.priceZoom : 0,
+      priceFormatter: new Intl.NumberFormat("en-US", { minimumFractionDigits: precision, maximumFractionDigits: precision }),
+      pointers: new Map(), pinchDistance: 0, suppressClick: false };
     const count = migrationCount; byId("#migrationCountBadge").textContent = countLabel(count); byId("#migrationEmptyState").hidden = count > 0; byId("#migrationGenerateButton").hidden = count === 0; byId("#migrationPathPanel").hidden = true; byId("#migrationLimitedNote").hidden = count === 0 || count > 3;
+    const panel = byId("#migrationPathPanel"); panel.classList.toggle("chart-maximized", Boolean(keepMaximized && count));
+    const maximize = byId("#migrationMaximize");
+    maximize.textContent = keepMaximized && count ? "↙" : "⛶"; maximize.title = keepMaximized && count ? "Restore chart" : "Maximize chart"; maximize.setAttribute("aria-label", maximize.title); maximize.setAttribute("aria-pressed", String(Boolean(keepMaximized && count)));
     const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = true;
+    byId("#migrationLimitedNote").textContent = count ? "Limited verified history; no broader trend is implied."
+      : "Only an activation is in scope. No migration path is available.";
+    if (!count && records.length) byId("#migrationPathSummary").textContent = "One canonical activation";
     if (count) byId("#migrationPathSummary").textContent = `${countLabel(count)} · ${records.length} canonical states · ${dateLabel(records[0].observed_at)} – ${dateLabel(records.at(-1).observed_at)}`;
     byId("#migrationGenerateButton").onclick = show;
     const hideButton = byId("#migrationHideButton"); hideButton.hidden = !canHidePath(chartOnly); hideButton.onclick = hide;
@@ -221,23 +428,77 @@
     dock.hidden = !chartOnly && !globalObject.edgeDocking?.canDock?.();
     dock.onclick = () => {
       const viewport = { windowStart: model.windowStart, windowSize: model.windowSize, selectedEventId: model.selected?.event_key };
-      if (chartOnly) { const target = new URLSearchParams({ symbol, focus: "migration-path", migration_start: String(viewport.windowStart), migration_size: String(viewport.windowSize) }); if (viewport.selectedEventId) target.set("migration_event", viewport.selectedEventId); globalObject.edgeDocking?.openInMain?.(`/mrz/symbols?${target}`); return; }
-      const opened = globalObject.edgeDocking?.openMigrationPath?.(symbol, { returnUrl: `${globalObject.location.pathname}${globalObject.location.search}`, ...viewport });
+      if (chartOnly) { const target = new URLSearchParams({ symbol, focus: "migration-path", migration_start: String(viewport.windowStart), migration_size: String(viewport.windowSize) }); if (viewport.selectedEventId) target.set("migration_event", viewport.selectedEventId); if (checkpoint) target.set("checkpoint", checkpoint); else if (legacyTime) target.set("as_known_at", legacyTime); globalObject.edgeDocking?.openInMain?.(`/mrz/symbols?${target}`); return; }
+      const opened = globalObject.edgeDocking?.openMigrationPath?.(symbol, { returnUrl: `${globalObject.location.pathname}${globalObject.location.search}`, checkpoint, asKnownAt: legacyTime, ...viewport });
       if (!opened) globalObject.alert?.("The dock window was blocked. Allow pop-ups for EDGE and try again.");
     };
-    const canvas = byId("#migrationPathCanvas"); canvas.onclick = (event) => { if (model.suppressClick) { model.suppressClick = false; return; } const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top); if (hit) selectRecord(hit.record); else dismissDetail(); };
+    const canvas = byId("#migrationPathCanvas"); canvas.onclick = (event) => { if (model.suppressClick) { model.suppressClick = false; return; } const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top, true); if (hit) selectRecord(hit.record); else dismissDetail(); };
     canvas.onwheel = (event) => { event.preventDefault(); if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) zoom(event.deltaY > 0 ? 1 : -1); else shiftWindow(event.deltaX > 0 ? 1 : -1); };
-    canvas.onpointerdown = (event) => { model.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY }); model.pinchDistance = 0; model.suppressClick = false; canvas.setPointerCapture?.(event.pointerId); };
-    canvas.onpointermove = (event) => { if (!model.pointers.has(event.pointerId)) return; const previous = model.pointers.get(event.pointerId); model.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY }); if (model.pointers.size > 1) { const points = [...model.pointers.values()]; const distance = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y); if (model.pinchDistance && Math.abs(distance - model.pinchDistance) >= 24) { zoom(distance > model.pinchDistance ? -1 : 1); model.pinchDistance = distance; model.suppressClick = true; } else if (!model.pinchDistance) model.pinchDistance = distance; return; } const delta = event.clientX - previous.x; if (Math.abs(delta) < 28) return; shiftWindow(delta < 0 ? 1 : -1); model.suppressClick = true; };
-    const releasePointer = (event) => { model.pointers.delete(event.pointerId); model.pinchDistance = 0; };
+    canvas.onpointerdown = (event) => {
+      model.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY, panX: event.clientX });
+      model.pinchDistance = 0;
+      if (model.pointers.size === 1) model.suppressClick = false;
+      canvas.setPointerCapture?.(event.pointerId);
+    };
+    canvas.onpointermove = (event) => {
+      const point = model.pointers.get(event.pointerId);
+      if (!point) return;
+      point.x = event.clientX;
+      point.y = event.clientY;
+      if (model.pointers.size > 1) {
+        const [first, second] = model.pointers.values();
+        const distance = Math.hypot(first.x - second.x, first.y - second.y);
+        if (model.pinchDistance && Math.abs(distance - model.pinchDistance) >= 24) {
+          zoom(distance > model.pinchDistance ? -1 : 1);
+          model.pinchDistance = distance;
+          model.suppressClick = true;
+        } else if (!model.pinchDistance) model.pinchDistance = distance;
+        return;
+      }
+      const delta = point.x - point.panX;
+      if (Math.abs(delta) < 28) return;
+      point.panX = point.x;
+      shiftWindow(delta < 0 ? 1 : -1);
+      model.suppressClick = true;
+    };
+    const releasePointer = (event) => {
+      model.pointers.delete(event.pointerId);
+      model.pinchDistance = 0;
+      for (const point of model.pointers.values()) point.panX = point.x;
+    };
     canvas.onpointerup = releasePointer;
     canvas.onpointercancel = releasePointer;
-    canvas.onmousemove = (event) => { const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top); canvas.title = hit ? `MRZ #${hit.record.sequence} · ${dateLabel(hit.record.observed_at)}` : ""; };
-    canvas.onkeydown = (event) => { if (event.key === "Escape") { dismissDetail(); return; } if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return; event.preventDefault(); const recordsNow = visibleRecords(); const selectedIndex = recordsNow.findIndex((record) => record === model.selected); const nextIndex = event.key === "ArrowLeft" ? selectedIndex - 1 : selectedIndex + 1; if (nextIndex >= 0 && nextIndex < recordsNow.length) selectRecord(recordsNow[nextIndex]); else shiftWindow(event.key === "ArrowLeft" ? -1 : 1); };
+    canvas.onmousemove = (event) => { const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top); canvas.title = hit ? `MRZ #${hit.record.sequence} · ${model.exactTime(hit.record.observed_at)}` : ""; };
+    canvas.onkeydown = (event) => { if (event.key === "Escape") { dismissDetail(); return; } if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return; event.preventDefault(); const recordsNow = visibleRecords(); const selectedIndex = recordsNow.findIndex((record) => record === model.selected); const nextIndex = selectedIndex < 0 ? (event.key === "ArrowLeft" ? recordsNow.length - 1 : 0) : event.key === "ArrowLeft" ? selectedIndex - 1 : selectedIndex + 1; if (nextIndex >= 0 && nextIndex < recordsNow.length) selectRecord(recordsNow[nextIndex]); else shiftWindow(event.key === "ArrowLeft" ? -1 : 1); };
     resizeObserver?.disconnect(); if (typeof globalObject.ResizeObserver === "function") { resizeObserver = new globalObject.ResizeObserver(draw); resizeObserver.observe(byId("#migrationChartScroll")); }
     renderWindowControls();
-    if (params.get("focus") === "migration-path" && count) globalObject.requestAnimationFrame(() => show({ preserveViewport: true }));
+    if (count && !wasHidden && (autoShow || params.get("focus") === "migration-path")) {
+      globalObject.requestAnimationFrame(() => {
+        if (model.symbol === symbol) show({ preserveViewport: true, scroll: !autoShow });
+      });
+    }
     if (chartOnly) globalObject.edgeDocking?.trackDockedWindow?.("migration-path");
+  }
+
+  function showInvestigationSelection(event, reveal = true) {
+    model.selected = model.records.find((record) => record.event_key === event?.stateKey) || null;
+    model.activeMss = event?.category === "MSS" ? event : null;
+    const selected = model.records.indexOf(model.selected);
+    const related = model.records.findIndex((record) => record.event_key === model.activeMss?.brokenStateKey);
+    const previous = model.records.findIndex((record) => record.event_key === model.activeMss?.previousStateKey);
+    const indices = [selected, related, previous].filter((index) => index >= 0);
+    if (visibleRecords().length && indices.some((index) => index < model.windowStart || index >= model.windowStart + model.windowSize) && reveal) {
+      const first = Math.min(...indices);
+      const last = Math.max(...indices);
+      model.windowSize = Math.max(model.windowSize, last - first + 1);
+      model.windowStart = clampWindowStart(model.records.length, Math.min(first, Math.max(model.windowStart, last - model.windowSize + 1)), model.windowSize);
+    }
+    if (reveal && selected >= 0 && !model.generated) {
+      const stateOnly = !model.migrationCount;
+      if (stateOnly) byId("#migrationLimitedNote").hidden = false;
+      show({ preserveViewport: true, scroll: false, stateOnly });
+    }
+    draw();
   }
 
   function setStructuralIntelligence(intelligence) {
@@ -246,7 +507,7 @@
     if (model.generated) draw();
   }
 
-  const exported = { canHidePath, clampWindowStart, collisionAwareIndices, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
+  const exported = { mssGeometry, sequenceWindow, showInvestigationSelection, canHidePath, clampWindowStart, collisionAwareIndices, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
   globalObject.edgeMigrationPath = exported;
   if (typeof module === "object" && module.exports) module.exports = exported;
 }(globalThis));

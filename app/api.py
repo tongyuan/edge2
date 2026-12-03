@@ -5,20 +5,28 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Mapping
 from urllib.parse import urlencode
+from uuid import UUID
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Header, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from psycopg2.errors import ReadOnlySqlTransaction
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.activation_feasibility import ActivationFeasibilityService
+from app.cel import CanonicalEvidenceLedger, Checkpoint
+from app.cel_capture import CelIntegrityError, json_text
+from app.cel_opportunities import OpportunityEvidence
+from app.cel_replay import CanonicalReplay, legacy_verification
 from app.concentration import MIN_CLUSTER_OBSERVATIONS
 from app.config import Settings
 from app.domain import Route
-from app.group_tracking import SavedGroupInput, SavedGroupNameConflict
+from app.group_tracking import SavedGroupInput, SavedGroupNameConflict, SavedGroupRevisionConflict
 from app.group_evidence import (
     build_all_groups_evidence,
     build_named_group_evidence,
@@ -33,7 +41,9 @@ from app.notifications import (
     PushSubscriptionDelete,
     PushSubscriptionPayload,
 )
+from app.operator_access import require_operator
 from app.opportunity_intelligence import (
+    _observation_event,
     build_empty_symbol_opportunity,
     build_opportunity_overview,
     build_symbol_opportunity,
@@ -46,7 +56,10 @@ from app.repository import (
     json_diagnostics,
     sanitize_payload,
 )
-from app.validation import ObservationPayload, TradeDeskLifecyclePayload
+from app.stdev_evidence import ObservationIdentityConflict, StdevEvidenceRepository
+from app.stdev_tracker import StdevTracker
+from app.structure_breadth import StructureBreadth
+from app.validation import ObservationPayload, TradeDeskLifecyclePayload, normalize_symbol
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -110,8 +123,11 @@ def create_app(
     web_push_sender: Any | None = None,
 ) -> FastAPI:
     resolved = settings or Settings.from_env()
+    operator_password = resolved.operator_password if resolved.app_env == "production" else None
     configure_logging(resolved.log_level)
     repository = EdgeRepository(resolved.database_url)
+    stdev_repository = StdevEvidenceRepository(resolved.database_url)
+    stdev_tracker = StdevTracker(resolved.database_url)
     notification_repository = NotificationRepository(resolved.database_url)
     notification_service = NotificationService(
         resolved,
@@ -130,8 +146,10 @@ def create_app(
         title="EDGE 2.0",
         description="Operational SOURCE / ACTIVE MRZ state engine",
         version="2.0.0",
+        dependencies=[Depends(require_operator(operator_password))] if operator_password else None,
         lifespan=lifespan,
-        docs_url="/docs",
+        docs_url=None if operator_password else "/docs",
+        openapi_url=None if operator_password else "/openapi.json",
         redoc_url=None,
     )
     application.state.settings = resolved
@@ -271,7 +289,7 @@ def create_app(
     @application.get("/health")
     def health() -> JSONResponse:
         try:
-            return JSONResponse(repository.health())
+            payload = repository.health()
         except Exception:
             LOGGER.exception("Health check failed")
             return JSONResponse(
@@ -283,12 +301,26 @@ def create_app(
                 },
                 status_code=503,
             )
+        if resolved.app_env == "production" and resolved.cel_replay_enabled:
+            try:
+                cel = CanonicalEvidenceLedger(resolved.database_url).publication_health(
+                    reads_enabled=resolved.production_cel_reads,
+                    publisher_enabled=resolved.cel_publisher_enabled,
+                )
+            except Exception:
+                LOGGER.exception("CEL health check failed")
+                cel = {"status": "unavailable", "sealed_evidence": "unavailable"}
+            payload["cel"] = cel
+            if cel["status"] != "ready":
+                payload["status"] = "degraded"
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @application.post("/webhook/tradingview")
     async def tradingview_webhook(
         request: Request,
         background_tasks: BackgroundTasks,
     ) -> JSONResponse:
+        received_at = datetime.now(timezone.utc)
         raw_body = await request.body()
         if len(raw_body) > resolved.max_request_bytes:
             record_rejection(
@@ -328,7 +360,9 @@ def create_app(
             return JSONResponse({"ok": False, "error": "authentication_failed"}, status_code=401)
 
         try:
-            payload = ObservationPayload.model_validate(raw_payload)
+            enriched = isinstance(raw_payload, dict) and "htf_sd" in raw_payload
+            base = {key: value for key, value in raw_payload.items() if key != "htf_sd"} if enriched else raw_payload
+            payload = ObservationPayload.model_validate(base)
         except ValidationError as exc:
             record_rejection(
                 repository,
@@ -364,49 +398,56 @@ def create_app(
             )
             return JSONResponse({"ok": False, "error": "processing_failed"}, status_code=500)
 
+        for transition in outcome.triggered_transitions:
+            log_transition(transition)
+        background_tasks.add_task(run_notification_trigger, notification_service, payload.event_id)
+        stdev = {}
+        if enriched:
+            try:
+                # Keep supplementary decimals exact without changing the existing canonical JSON parser.
+                exact = json.loads(raw_body, parse_float=Decimal, parse_constant=Decimal)["htf_sd"]
+                stdev = {"stdev": stdev_repository.record(
+                    payload, exact, received_at,
+                    on_live_receipt=None if outcome.duplicate else notification_repository.queue_live_stdev,
+                )}
+            except ObservationIdentityConflict:
+                return JSONResponse(
+                    {"ok": False, "error": "stdev_canonical_identity_conflict", "event_id": outcome.event_id},
+                    status_code=409,
+                )
+            except Exception:
+                LOGGER.exception("Supplementary STDEV persistence failed",
+                                 extra={"event_id": outcome.event_id, "symbol": outcome.symbol})
+                record_rejection(
+                    repository, raw_body=raw_body, event_id=payload.event_id,
+                    reason_code="stdev_storage_failed", sanitized_payload=sanitized,
+                    diagnostics={"canonical_committed": True, "retryable": True},
+                )
+                return JSONResponse(
+                    {"ok": False, "error": "stdev_storage_failed", "canonical_committed": True,
+                     "retryable": True, "event_id": outcome.event_id},
+                    status_code=503,
+                )
+
         if outcome.duplicate:
             LOGGER.info(
                 "Duplicate webhook ignored",
                 extra={"event_id": outcome.event_id, "symbol": outcome.symbol},
             )
-            background_tasks.add_task(
-                run_notification_trigger,
-                notification_service,
-                payload.event_id,
-            )
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "accepted": False,
-                    "duplicate": True,
-                    "event_id": outcome.event_id,
-                    "symbol": outcome.symbol,
-                }
-            )
+            return JSONResponse({
+                "ok": True, "accepted": False, "duplicate": True,
+                "event_id": outcome.event_id, "symbol": outcome.symbol, **stdev,
+            })
 
-        for transition in outcome.triggered_transitions:
-            log_transition(transition)
-        background_tasks.add_task(
-            run_notification_trigger,
-            notification_service,
-            payload.event_id,
-        )
         detail = repository.symbol_detail(outcome.symbol)
         LOGGER.info(
             "Webhook accepted",
             extra={"event_id": outcome.event_id, "symbol": outcome.symbol},
         )
-        return JSONResponse(
-            {
-                "ok": True,
-                "accepted": True,
-                "duplicate": False,
-                "event_id": outcome.event_id,
-                "symbol": outcome.symbol,
-                "state": detail,
-            },
-            status_code=201,
-        )
+        return JSONResponse({
+            "ok": True, "accepted": True, "duplicate": False,
+            "event_id": outcome.event_id, "symbol": outcome.symbol, "state": detail, **stdev,
+        }, status_code=201)
 
     @application.post("/api/tradedesk/lifecycle")
     def tradedesk_lifecycle(
@@ -482,12 +523,29 @@ def create_app(
     @application.get("/api/group-evidence")
     def all_group_evidence(
         window: str = Query("24H", pattern=r"^(24H|5D|20D)$"),
+        checkpoint: str | None = Query(None),
     ) -> JSONResponse:
         try:
             inputs = repository.group_evidence_inputs(window)
             if inputs is None:
                 raise RuntimeError("all-groups snapshot unexpectedly missing")
             payload = build_all_groups_evidence(inputs)
+            observations = inputs["location_observations"]
+            selected = None
+            if checkpoint is not None:
+                ledger = evidence_ledger()
+                selected = select_checkpoint(ledger, checkpoint)
+                symbols = sorted({symbol for group in inputs["groups"] for symbol in group["members"]})
+                visible = {row["observation_event_id"] for row in ledger.read(selected, symbols=symbols, kind="OBSERVATION")}
+                observations = [row for row in observations if row.event_id in visible]
+            payload["radar_stdev"] = stdev_tracker.project(
+                [_observation_event(row) for row in observations if row.received_at <= inputs["as_of"]],
+                checkpoint=selected, cutoff=inputs["as_of"], groups=inputs["groups"],
+            )
+        except HTTPException:
+            raise
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found") from exc
         except Exception:
             LOGGER.exception("All-groups evidence snapshot failed")
             return JSONResponse(
@@ -531,13 +589,14 @@ def create_app(
     def symbol_structural_intelligence(
         symbol: str,
         as_known_at: datetime | None = Query(default=None),
+        checkpoint: str | None = Query(default=None),
     ) -> JSONResponse:
         """One replay-safe structural result shared by every workspace."""
+        replay = checkpoint_replay(symbol, checkpoint, as_known_at)
         try:
-            payload = repository.structural_intelligence(
-                symbol,
-                as_known_at=as_known_at,
-            )
+            payload = replay.intelligence() if replay else repository.structural_intelligence(symbol, as_known_at=as_known_at)
+            if not replay:
+                payload["evidence_snapshot"] = legacy_verification(as_known_at)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception:
@@ -725,8 +784,14 @@ def create_app(
     def symbol_opportunity(
         symbol: str,
         as_known_at: datetime | None = Query(None),
+        checkpoint: str | None = Query(default=None),
     ) -> JSONResponse:
         """Return one symbol's as-known-at opportunity reconstruction."""
+        replay = checkpoint_replay(symbol, checkpoint, as_known_at)
+        if replay:
+            payload = replay.opportunity()
+            payload["stdev"] = stdev_tracker.project(payload["observations"], checkpoint=replay.checkpoint)
+            return JSONResponse(payload, headers={"Cache-Control": "no-store, max-age=0"})
         try:
             inputs = repository.opportunity_intelligence_inputs(symbols=[symbol])
             payload = build_symbol_opportunity(
@@ -748,6 +813,10 @@ def create_app(
                     )
                 else:
                     raise HTTPException(status_code=404, detail="opportunity_not_found")
+            payload["evidence_snapshot"] = legacy_verification(as_known_at)
+            payload["stdev"] = stdev_tracker.project(
+                payload["observations"], cutoff=datetime.fromisoformat(payload["as_known_at"]),
+            )
         except HTTPException:
             raise
         except Exception:
@@ -771,6 +840,8 @@ def create_app(
             group = repository.create_saved_group(payload.name, payload.members)
         except SavedGroupNameConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ReadOnlySqlTransaction as exc:
+            raise HTTPException(status_code=503, detail="Saved groups are read-only on this server. Open a writable workspace to save your changes.") from exc
         report = repository.saved_group_report(group["id"])
         return JSONResponse(
             report,
@@ -789,11 +860,17 @@ def create_app(
         )
 
     @application.put("/api/groups/{group_id}")
-    def update_saved_group(group_id: int, payload: SavedGroupInput) -> JSONResponse:
+    def update_saved_group(group_id: int, payload: SavedGroupInput,
+                           group_revision: datetime | None = Header(default=None)) -> JSONResponse:
+        if group_revision is not None and group_revision.utcoffset() is None:
+            raise HTTPException(status_code=400, detail="A timezone-aware group revision is required")
         try:
-            group = repository.update_saved_group(group_id, payload.name, payload.members)
-        except SavedGroupNameConflict as exc:
+            group = repository.update_saved_group(group_id, payload.name, payload.members,
+                                                  expected_updated_at=group_revision)
+        except (SavedGroupNameConflict, SavedGroupRevisionConflict) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ReadOnlySqlTransaction as exc:
+            raise HTTPException(status_code=503, detail="Saved groups are read-only on this server. Open a writable workspace to save your changes.") from exc
         if group is None:
             raise HTTPException(status_code=404, detail="group_not_found")
         report = repository.saved_group_report(group_id)
@@ -1050,10 +1127,149 @@ def create_app(
             raise HTTPException(status_code=404, detail="symbol_not_found")
         return detail
 
-    @application.get("/api/symbols/{symbol}/history")
-    def symbol_inspection_history(symbol: str) -> JSONResponse:
+    def evidence_ledger() -> CanonicalEvidenceLedger:
+        if not resolved.cel_replay_enabled or not (
+            resolved.app_env in {"development", "test"} or resolved.production_cel_reads
+        ):
+            raise HTTPException(status_code=404, detail="checkpoint_replay_unavailable")
+        return CanonicalEvidenceLedger(resolved.database_url)
+
+    def select_checkpoint(ledger: CanonicalEvidenceLedger, token: str) -> Checkpoint:
         try:
-            history = repository.symbol_inspection_history(symbol)
+            selected = ledger.current_checkpoint() if token == "latest" else Checkpoint.from_token(token)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="invalid_checkpoint") from exc
+        if selected is None:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found")
+        return selected
+
+    def checkpoint_replay(symbol: str, token: str | None, as_known_at: datetime | None) -> CanonicalReplay | None:
+        if token is None:
+            return None
+        if as_known_at is not None:
+            raise HTTPException(status_code=400, detail="choose_checkpoint_or_legacy_time")
+        ledger = evidence_ledger()
+        try:
+            return CanonicalReplay(ledger, symbol, select_checkpoint(ledger, token))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CelIntegrityError as exc:
+            LOGGER.exception("CEL checkpoint integrity failure")
+            raise HTTPException(status_code=503, detail="checkpoint_evidence_unavailable") from exc
+
+    def opportunity_response(checkpoint: str, symbol: str | None = None, *,
+                             tracker_window: str | None = None, tracker_as_of: datetime | None = None) -> JSONResponse:
+        ledger = evidence_ledger()
+        evidence = OpportunityEvidence(ledger, select_checkpoint(ledger, checkpoint), live=checkpoint == "latest")
+        try:
+            material = (evidence.groups(radar_window=tracker_window, radar_as_of=tracker_as_of)
+                        if symbol is None else evidence.symbol(symbol))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CelIntegrityError as exc:
+            LOGGER.exception("CEL opportunity evidence integrity failure")
+            raise HTTPException(status_code=503, detail="checkpoint_evidence_unavailable") from exc
+        return JSONResponse(material, headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/symbols/{symbol}/opportunity-evidence")
+    def symbol_opportunity_evidence(symbol: str, checkpoint: str = Query("latest")) -> JSONResponse:
+        return opportunity_response(checkpoint, symbol)
+
+    @application.get("/api/group-opportunities")
+    def group_opportunity_evidence(
+        checkpoint: str = Query("latest"),
+        tracker_window: Literal["24H", "5D", "20D"] | None = Query(default=None),
+        tracker_as_of: datetime | None = Query(default=None),
+    ) -> JSONResponse:
+        if tracker_as_of is not None and (tracker_window is None or tracker_as_of.utcoffset() is None):
+            raise HTTPException(status_code=400, detail="A timezone-aware tracker cutoff requires a tracker period")
+        return opportunity_response(checkpoint, tracker_window=tracker_window, tracker_as_of=tracker_as_of)
+
+    @application.get("/api/group-structure-breadth")
+    def group_structure_breadth(
+        checkpoint: str = Query("latest"), as_of: datetime | None = Query(default=None),
+    ) -> JSONResponse:
+        end = as_of or datetime.now(timezone.utc)
+        if end.utcoffset() is None:
+            raise HTTPException(status_code=400, detail="A timezone-aware breadth cutoff is required")
+        ledger = evidence_ledger()
+        selected = select_checkpoint(ledger, checkpoint)
+        try:
+            payload = StructureBreadth(ledger, selected, live=checkpoint == "latest").read(end)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found") from exc
+        except CelIntegrityError as exc:
+            LOGGER.exception("CEL Structure Breadth evidence integrity failure")
+            raise HTTPException(status_code=503, detail="structure_breadth_unavailable") from exc
+        return JSONResponse(jsonable_encoder(payload), headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/symbols/{symbol}/evidence-checkpoints")
+    def evidence_checkpoints(symbol: str, checkpoint: str = Query("latest")) -> JSONResponse:
+        ledger = evidence_ledger()
+        selected = select_checkpoint(ledger, checkpoint)
+        try:
+            choices = ledger.checkpoints(selected, normalize_symbol(symbol))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse({"selected": selected.token, "checkpoints": [item.token for item in choices]},
+                            headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/symbols/{symbol}/canonical-evidence")
+    def canonical_evidence(symbol: str, checkpoint: str = Query("latest"), evidence_id: str | None = None,
+                           version_id: str | None = None, history: bool = False,
+                           native_key: str | None = Query(default=None, min_length=1, max_length=512),
+                           kind: Literal["MRZ_ACTIVATED", "MRZ_MIGRATED"] | None = None) -> JSONResponse:
+        ledger = evidence_ledger()
+        if resolved.app_env == "production" and (history or not (native_key or evidence_id or version_id)):
+            raise HTTPException(status_code=404, detail="checkpoint_audit_unavailable")
+        selected = select_checkpoint(ledger, checkpoint)
+        try:
+            if (native_key is None) != (kind is None) or (native_key and (history or evidence_id or version_id)):
+                raise ValueError("Use a native MRZ reference with its kind, or an evidence identity or version")
+            if evidence_id is not None:
+                evidence_id = str(UUID(evidence_id))
+            if version_id is not None:
+                version_id = str(UUID(version_id))
+            normalized = normalize_symbol(symbol)
+            matches = ledger.resolve_alias(selected, native_key) if native_key else ()
+            if native_key:
+                records = ledger.read(selected, symbol=normalized, evidence_id=matches[0], kind=kind) if len(matches) == 1 else []
+                records = [row for row in records if row["effect"] != "retract"]
+            else:
+                records = ledger.read(selected, symbol=normalized, evidence_id=evidence_id,
+                                      version_id=version_id, history=history)
+            excluded = ledger.coverage_exclusion(selected, normalized) if not records else None
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CelIntegrityError as exc:
+            LOGGER.exception("CEL evidence integrity failure")
+            raise HTTPException(status_code=503, detail="checkpoint_evidence_unavailable") from exc
+        return JSONResponse(json.loads(json_text({"checkpoint": selected.token, "records": records,
+                                                 "coverage_exclusion": excluded,
+                                                 **({"native_key": native_key} if native_key else {})})),
+                            headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/symbols/{symbol}/history")
+    def symbol_inspection_history(symbol: str, as_known_at: datetime | None = Query(default=None),
+                                  checkpoint: str | None = Query(default=None),
+                                  native_references: bool = False) -> JSONResponse:
+        replay = checkpoint_replay(symbol, checkpoint, as_known_at)
+        try:
+            history = replay.history() if replay else repository.symbol_inspection_history(symbol, as_known_at=as_known_at)
+            if replay and native_references and replay.metadata["instrument_id"]:
+                history["native_mrz_references"] = evidence_ledger().native_mrz_references(
+                    replay.checkpoint, replay.metadata["instrument_id"],
+                )
+            if not replay:
+                history["evidence_snapshot"] = legacy_verification(as_known_at)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JSONResponse(history, headers={"Cache-Control": "no-store, max-age=0"})

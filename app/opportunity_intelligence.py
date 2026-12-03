@@ -94,6 +94,7 @@ def _near_miss_event(row: Mapping[str, Any]) -> dict[str, Any] | None:
     return {
         "source_tracker": "NEAR_MISS",
         "event_type": "MRZ_NEAR_MISS",
+        "episode_key": str(row.get("episode_key") or row["id"]),
         "canonical_event_id": str(
             row.get("canonical_candidate_identity")
             or row.get("episode_key")
@@ -106,6 +107,7 @@ def _near_miss_event(row: Mapping[str, Any]) -> dict[str, Any] | None:
         ),
         "symbol": str(row["symbol"]),
         "route": str(row["route_owner"]),
+        "candidate_occurred_at": iso(row.get("canonical_candidate_timestamp")),
         "effective_at": iso(row.get("canonical_candidate_timestamp") or row["started_at"]),
         "known_at": iso(row["started_at"]),
         "ended_at": iso(row.get("ended_at")),
@@ -113,6 +115,7 @@ def _near_miss_event(row: Mapping[str, Any]) -> dict[str, Any] | None:
         "price": decimal_text(row.get("canonical_candidate_midpoint")),
         "lower_bound": decimal_text(row.get("canonical_candidate_lower")),
         "upper_bound": decimal_text(row.get("canonical_candidate_upper")),
+        "deviation_pct": decimal_text(row.get("canonical_minimum_required_allowance_pct")),
         "structural_location": row.get("canonical_structural_location"),
         "supporting_observation_count": row.get(
             "canonical_supporting_observation_count"
@@ -123,8 +126,10 @@ def _near_miss_event(row: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _mrz_lifecycles(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    ordered = sorted(
+def _mrz_lifecycles(
+    rows: Sequence[Mapping[str, Any]], *, checkpoint_ordered: bool = False,
+) -> list[dict[str, Any]]:
+    ordered = rows if checkpoint_ordered else sorted(
         rows,
         key=lambda row: (
             _utc(row["occurred_at"]),
@@ -158,9 +163,9 @@ def _mrz_lifecycles(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                 "route": str(row["route_owner"]),
                 "sequence": int(row["sequence"]),
                 "effective_at": iso(row["occurred_at"]),
-                "known_at": iso(row["trigger_received_at"]),
+                "known_at": None if checkpoint_ordered else iso(row["trigger_received_at"]),
                 "ended_effective_at": iso(next_row["occurred_at"]) if next_row else None,
-                "ended_known_at": iso(next_row["trigger_received_at"]) if next_row else None,
+                "ended_known_at": iso(next_row["trigger_received_at"]) if next_row and not checkpoint_ordered else None,
                 "price": decimal_text(row["new_core_mrz_midpoint"]),
                 "lower_bound": decimal_text(lower),
                 "upper_bound": decimal_text(upper),
@@ -178,6 +183,8 @@ def _mrz_lifecycles(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
                     or row.get("confirming_observation_count")
                     or 0
                 ),
+                **({**row["evidence"], "ended_publication_no": next_row["evidence"]["publication_no"] if next_row else None}
+                   if checkpoint_ordered else {}),
             }
         )
     return lifecycles
@@ -297,6 +304,12 @@ def _filter_known(
     ]
 
 
+def _knowledge_order(item: Mapping[str, Any]) -> int | datetime:
+    if "publication_no" in item:
+        return int(item["publication_no"])
+    return _parse_iso(item["known_at"])
+
+
 def _state_history(
     route: str,
     observations: Sequence[Mapping[str, Any]],
@@ -312,6 +325,7 @@ def _state_history(
                 "label": STATE_LABELS[state],
                 "effective_at": event["effective_at"],
                 "known_at": event["known_at"],
+                **({"publication_no": event["publication_no"]} if "publication_no" in event else {}),
                 "canonical_event_id": event["canonical_event_id"],
                 "reason": reason,
             }
@@ -335,7 +349,7 @@ def _state_history(
             )
     changes.sort(
         key=lambda item: (
-            _parse_iso(item["known_at"]),
+            _knowledge_order(item),
             _parse_iso(item["effective_at"]),
             item["canonical_event_id"],
         )
@@ -440,11 +454,16 @@ def build_symbol_opportunity(
     symbol: str,
     *,
     as_known_at: datetime | None = None,
+    checkpoint_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     normalized = symbol.upper()
-    snapshot_at = _utc(inputs["as_of"])
-    cursor = _as_known_at(as_known_at, snapshot_at)
-    canonical = build_canonical_opportunity_evidence(inputs, normalized, cursor)
+    if checkpoint_evidence is None:
+        snapshot_at = _utc(inputs["as_of"])
+        cursor = _as_known_at(as_known_at, snapshot_at)
+        canonical = build_canonical_opportunity_evidence(inputs, normalized, cursor)
+    else:
+        snapshot_at = cursor = None
+        canonical = checkpoint_evidence
     if canonical is None:
         return None
     source_observations = canonical["source_observations"]
@@ -478,7 +497,7 @@ def build_symbol_opportunity(
         latest_evidence = max(
             [*route_observations, *route_near, *route_lifecycles],
             key=lambda item: (
-                _parse_iso(item["known_at"]),
+                _knowledge_order(item),
                 _parse_iso(item["effective_at"]),
                 item["canonical_event_id"],
             ),
@@ -495,7 +514,7 @@ def build_symbol_opportunity(
                 ],
                 key=lambda item: (
                     _parse_iso(item["effective_at"]),
-                    _parse_iso(item["known_at"]),
+                    _knowledge_order(item),
                     item["canonical_event_id"],
                 ),
             ),
@@ -522,6 +541,8 @@ def build_symbol_opportunity(
                 "origin_event_id": route_observations[0]["canonical_event_id"],
                 "origin_effective_at": route_observations[0]["effective_at"],
                 "first_known_at": route_observations[0]["known_at"],
+                **({"first_publication_no": route_observations[0]["publication_no"]}
+                   if checkpoint_evidence is not None else {}),
                 "state": state,
                 "state_label": STATE_LABELS[state],
                 "state_history": history,
@@ -557,12 +578,15 @@ def build_symbol_opportunity(
     episodes.sort(
         key=lambda item: (
             -STATE_RANK[item["state"]],
-            item["first_known_at"],
+            item["first_publication_no"] if checkpoint_evidence is not None else item["first_known_at"],
             item["hypothesis"],
         )
     )
     latest_episode = episodes[0]
     latest_location = observation_events[-1].get("ipda_location_label")
+    latest = latest_episode["latest_relevant_event"]
+    boundary = (f"published at checkpoint {latest['publication_no']}" if checkpoint_evidence is not None
+                else f"known at {latest['known_at']}")
     assessment = {
         "what_happened": (
             f"{len(observation_events)} canonical route/IPDA observations, "
@@ -570,8 +594,7 @@ def build_symbol_opportunity(
             "authoritative MRZ lifecycle event(s) are available at this replay cursor."
         ),
         "what_changed": (
-            f"Latest material evidence: {latest_episode['latest_relevant_event']['event_type']} "
-            f"known at {latest_episode['latest_relevant_event']['known_at']}."
+            f"Latest material evidence: {latest['event_type']} {boundary}."
         ),
         "conflicting_evidence": (
             f"Both BTD and STR hypotheses remain visible ({sum(item['hypothesis'] == 'BTD' for item in episodes)} BTD, "
@@ -597,11 +620,6 @@ def build_symbol_opportunity(
         "pressure_observations": pressure,
         "persisted_current_pressure_events": persisted_pressure,
         "pressure_retirement": {"status": "retired", "active_projection": False},
-        "ote": {
-            "status": "not_connected",
-            "source": "EDGE_BOT",
-            "message": "OTE feed not connected (planned); no OTE price markers are shown.",
-        },
         "assessment": assessment,
     }
 
@@ -611,10 +629,11 @@ def build_empty_symbol_opportunity(
     symbol: str,
     *,
     as_known_at: datetime | None = None,
+    checkpoint_selected: bool = False,
 ) -> dict[str, Any]:
     """Represent a valid replay cutoff before a group member has known evidence."""
-    snapshot_at = _utc(inputs["as_of"])
-    cursor = _as_known_at(as_known_at, snapshot_at)
+    snapshot_at = None if checkpoint_selected else _utc(inputs["as_of"])
+    cursor = None if checkpoint_selected else _as_known_at(as_known_at, snapshot_at)
     return {
         "schema_version": "opportunity-intelligence.phase2",
         "symbol": symbol.upper(),
@@ -629,11 +648,6 @@ def build_empty_symbol_opportunity(
         "pressure_observations": [],
         "persisted_current_pressure_events": [],
         "pressure_retirement": {"status": "retired", "active_projection": False},
-        "ote": {
-            "status": "not_connected",
-            "source": "EDGE_BOT",
-            "message": "OTE feed not connected (planned); no OTE price markers are shown.",
-        },
         "assessment": {
             "what_happened": "No canonical evidence is known at this replay cursor.",
             "what_changed": "No historical change is available at this replay cursor.",
@@ -808,8 +822,4 @@ def build_opportunity_overview(
             "invented observation-count threshold. Near Miss and Structure Established "
             "come only from canonical events."
         ),
-        "ote": {
-            "status": "not_connected",
-            "message": "OTE feed not connected (planned).",
-        },
     }
