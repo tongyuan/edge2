@@ -492,7 +492,9 @@
       return { type: "tracker", category, groupId, symbol: params.get("drawer_symbol"),
         direction: direction === "unchanged" ? "same_midpoint" : direction, stdevFilters };
     }
-    if (kind === "unique" || (kind === "group" && groupId)) return { type: kind, groupId, route: params.get("drawer_route") };
+    if (kind === "unique" || (kind === "group" && groupId)) return {
+      type: kind, groupId, route: params.get("drawer_route"), symbol: params.get("drawer_symbol"),
+    };
     if (kind === "location-flow" && groupId) return { type: kind, groupId, transition: params.get("flow_transition") };
     if (kind === "breadth") return { type: kind, groupId, category: params.get("breadth_category") };
     if (kind === "coverage") return { type: kind };
@@ -809,10 +811,29 @@
     return groups;
   }
 
-  async function loadRadarOpportunities(overview, window, fetchOptions) {
+  async function loadRadarOpportunities(overview, savedGroups, window, fetchOptions) {
+    const checkpoint = query().get("checkpoint");
+    if (!checkpoint || checkpoint === "latest") {
+      const params = new URLSearchParams({ window, activity_as_of: overview.window.as_of });
+      try {
+        const response = await globalObject.fetch(`/api/group-mss-intelligence?${params}`, fetchOptions);
+        if (!response.ok) return null;
+        const readout = await response.json();
+        const groups = new Map(readout.groups.map((group) => [String(group.group_id), group]));
+        if (readout.window !== window || Date.parse(readout.activity_as_of) !== Date.parse(overview.window.as_of)
+          || groups.size !== overview.groups.length || groups.size !== savedGroups.length
+          || savedGroups.some((group) => {
+            const linked = groups.get(String(group.id));
+            return linked?.member_count !== group.members?.length || linked?.name !== group.name;
+          })) return null;
+        return globalObject.edgeGroupRadar.unifiedReadout(readout, savedGroups);
+      } catch (error) {
+        if (error.name === "AbortError") throw error;
+        return null;
+      }
+    }
     const params = new URLSearchParams({ tracker_window: window });
     if (overview.window?.as_of) params.set("tracker_as_of", overview.window.as_of);
-    const checkpoint = query().get("checkpoint");
     if (checkpoint) params.set("checkpoint", checkpoint);
     try {
       const response = await globalObject.fetch(`/api/group-opportunities?${params}`, fetchOptions);
@@ -878,7 +899,7 @@
       const overviewResponse = results[0]; if (!overviewResponse.ok) throw new Error("Group data service unavailable.");
       const overview = await overviewResponse.json();
       const [radarOpportunities, radarBreadth] = scope.groupId === "all"
-        ? await Promise.all([loadRadarOpportunities(overview, scope.window, fetchOptions),
+        ? await Promise.all([loadRadarOpportunities(overview, results[1], scope.window, fetchOptions),
           loadRadarBreadth(overview, fetchOptions)]) : [null, null];
       if (requestId !== state.requestId || controller.signal.aborted) return;
       state.groups = results[1];

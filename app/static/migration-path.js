@@ -84,6 +84,38 @@
     }
     return selected.sort((left, right) => left - right);
   }
+  function labelPriority(pivot, selected) {
+    if (selected) return 0;
+    if (!pivot) return 4;
+    if (pivot.maturity === "developing") return 3;
+    return ["HIGH", "LOW"].includes(pivot.type) ? 2 : 1;
+  }
+
+  function placeStateLabels(candidates, markers, bounds, reserved = []) {
+    const occupied = [...reserved];
+    const placed = [];
+    for (const label of [...candidates].sort((a, b) => a.priority - b.priority || b.index - a.index)) {
+      const { x, y, half, side, preferred, priority } = label;
+      if (half * 2 > bounds.right - bounds.left) continue;
+      const halfHeight = 7;
+      const middle = Math.max(bounds.left + half, Math.min(bounds.right - half, x));
+      const opposite = y - side * 19;
+      const offsets = priority === 4 ? [preferred, preferred + side * 16]
+        : [preferred, preferred + side * 16, preferred + side * 32, opposite, opposite - side * 16];
+      const top = offsets.find((center) =>
+        center - halfHeight >= bounds.top && center + halfHeight <= bounds.bottom
+        && occupied.every((other) => Math.abs(center - other.top) >= halfHeight + (other.halfHeight ?? 7) + 3
+          || Math.abs(middle - other.middle) >= half + other.half + 5)
+        && markers.every((marker) => Math.abs(center - marker.y) >= halfHeight + marker.radius + 1
+          || Math.abs(middle - marker.x) >= half + marker.radius + 1));
+      if (top === undefined) continue;
+      const position = { ...label, middle, top, halfHeight };
+      occupied.push(position);
+      placed.push(position);
+    }
+    return placed;
+  }
+
   function visibleRecords() { return recordsInWindow(model.records, model.windowStart, model.windowSize); }
   function formatMigrationPrice(value) { return model.priceFormatter?.format(Number(value)) || model.formatPrice?.(value) || String(value); }
 
@@ -222,7 +254,7 @@
     canvas.dataset.windowStart = String(model.windowStart);
     canvas.dataset.windowSize = String(model.windowSize);
     const panel = byId("#migrationPathPanel"); const expanded = panel?.classList.contains("chart-maximized") || globalObject.document.body?.dataset.chartOnly === "migration-path";
-    const cssWidth = Math.max(host.clientWidth - 2, 320); const cssHeight = expanded ? Math.max(300, host.clientHeight - 2) : cssWidth < 680 ? 286 : 300; const ratio = Math.max(1, globalObject.devicePixelRatio || 1);
+    const cssWidth = host.clientWidth - 2; if (cssWidth < 1) return; const cssHeight = expanded ? Math.max(300, host.clientHeight - 2) : cssWidth < 680 ? 286 : 300; const ratio = Math.max(1, globalObject.devicePixelRatio || 1);
     canvas.width = Math.round(cssWidth * ratio); canvas.height = Math.round(cssHeight * ratio); canvas.style.width = `${cssWidth}px`; canvas.style.height = `${cssHeight}px`;
     const context = canvas.getContext("2d"); context.setTransform(ratio, 0, 0, ratio, 0, 0); context.clearRect(0, 0, cssWidth, cssHeight);
     context.font = "12px system-ui"; context.textBaseline = "middle";
@@ -314,23 +346,42 @@
       context.restore();
     }
     context.font = "12px system-ui";
-    const xPositions = positions.map((point) => point.cx); const selectedIndex = positions.findIndex((point) => point.item === model.selected);
-    collisionAwareIndices(xPositions, 42, [positions.length - 1, selectedIndex, positions.findIndex((point) => point.item.event_key === activeMss?.brokenStateKey)]).forEach((index) => {
-      const point = positions[index]; const pivot = structuralPivot(point.item);
+    const xPositions = positions.map((point) => point.cx);
+    const markers = positions.map(({ item, cx, cy }) => ({
+      x: cx, y: cy, radius: item === model.selected || item.event_key === activeMss?.brokenStateKey ? 10 : 6,
+    }));
+    const candidates = positions.map((point, index) => {
+      const pivot = structuralPivot(point.item);
       const broken = point.item.event_key === activeMss?.brokenStateKey && overlay.broken ? activeMss.broken_reference.type : null;
+      const selected = point.item === model.selected || model.selectedDevelopment?.pivot_event_key === point.item.event_key;
+      const side = ["LOW", "HL", "LL"].includes(broken || pivot?.type) ? 1 : -1;
       const label = broken ? `Broken ${broken} · ${activeMss.broken_reference.midpoint}`
         : pivot ? `${pivot.type}${pivot.maturity === "developing" ? "…" : ""} · #${point.item.sequence}` : `#${point.item.sequence}`;
-      const half = context.measureText(label).width / 2;
-      const middle = Math.max(half + 4, Math.min(cssWidth - half - 4, point.cx));
-      const preferred = Math.max(13, y(point.item.upper) - 13);
-      const overlapping = (top) => labels.some((placed) => Math.abs(top - placed.top) < (placed.halfHeight || 7) + 7
-        && Math.abs(middle - placed.middle) < half + placed.half + 5);
-      const verticallySpaced = [preferred, preferred - 16, preferred + 16, preferred - 32, preferred + 32]
-        .find((top) => top >= 12 && top <= cssHeight - 35 && !overlapping(top));
-      if (verticallySpaced === undefined) return;
-      labels.push({ top: verticallySpaced, middle, half });
-      context.fillStyle = broken ? mssColor : point.item === model.selected || index === positions.length - 1 ? "#f4f8fb" : "#d3dde6"; context.textAlign = "center";
-      context.fillText(label, middle, verticallySpaced);
+      return {
+        index, label, side, x: point.cx, y: point.cy,
+        half: context.measureText(label).width / 2,
+        priority: labelPriority(pivot, Boolean(broken || selected)),
+        preferred: pivot || broken ? point.cy + side * 19 : y(point.item.upper) - 13,
+        color: broken ? mssColor : selected || index === positions.length - 1 ? "#f4f8fb" : "#d3dde6",
+      };
+    });
+    const placed = placeStateLabels(candidates, markers, {
+      left: plot.left - 6, right: cssWidth - 4, top: 5, bottom: cssHeight - 34,
+    }, labels);
+    for (const label of placed) {
+      if (label.priority === 4 || (Math.abs(label.top - label.preferred) < 8 && Math.abs(label.middle - label.x) < 8)) continue;
+      const side = Math.sign(label.top - label.y);
+      context.strokeStyle = label.color;
+      context.lineWidth = 1;
+      context.beginPath();
+      context.moveTo(label.x, label.y + side * markers[label.index].radius);
+      context.lineTo(Math.max(label.middle - label.half, Math.min(label.middle + label.half, label.x)), label.top - side * label.halfHeight);
+      context.stroke();
+    }
+    context.textAlign = "center";
+    placed.forEach((label) => {
+      context.fillStyle = label.color;
+      context.fillText(label.label, label.middle, label.top);
     });
     collisionAwareIndices(xPositions, 88, [0, positions.length - 1]).forEach((index) => { const point = positions[index]; context.fillStyle = "#9aacbc"; context.textAlign = index === 0 ? "left" : index === positions.length - 1 ? "right" : "center"; context.fillText(dateLabel(point.item.observed_at).replace(/ \d{4}$/, ""), point.cx, cssHeight - 19); });
     context.strokeStyle = "#6f8293"; context.beginPath(); context.moveTo(pad.left, pad.top + height); context.lineTo(cssWidth - pad.right, pad.top + height); context.stroke();
@@ -427,8 +478,24 @@
     globalObject.edgeDocking?.decorateDockButton?.(dock, chartOnly ? "Undock MRZ Migration Path" : "Dock MRZ Migration Path");
     dock.hidden = !chartOnly && !globalObject.edgeDocking?.canDock?.();
     dock.onclick = () => {
-      const viewport = { windowStart: model.windowStart, windowSize: model.windowSize, selectedEventId: model.selected?.event_key };
-      if (chartOnly) { const target = new URLSearchParams({ symbol, focus: "migration-path", migration_start: String(viewport.windowStart), migration_size: String(viewport.windowSize) }); if (viewport.selectedEventId) target.set("migration_event", viewport.selectedEventId); if (checkpoint) target.set("checkpoint", checkpoint); else if (legacyTime) target.set("as_known_at", legacyTime); globalObject.edgeDocking?.openInMain?.(`/mrz/symbols?${target}`); return; }
+      const viewport = { windowStart: model.windowStart, windowSize: model.windowSize,
+        selectedEventId: model.selected?.event_key, mssEventId: model.activeMss?.canonical_event_id };
+      if (chartOnly) {
+        const returnPath = params.get("return");
+        const target = new URLSearchParams(returnPath?.startsWith("/mrz/symbols?")
+          ? returnPath.slice(returnPath.indexOf("?") + 1) : "");
+        target.delete("chart_only");
+        target.set("symbol", symbol);
+        target.set("focus", "migration-path");
+        target.set("migration_start", String(viewport.windowStart));
+        target.set("migration_size", String(viewport.windowSize));
+        if (viewport.selectedEventId) target.set("migration_event", viewport.selectedEventId);
+        if (viewport.mssEventId) target.set("event", viewport.mssEventId);
+        if (checkpoint) target.set("checkpoint", checkpoint);
+        else if (legacyTime) target.set("as_known_at", legacyTime);
+        globalObject.edgeDocking?.openInMain?.(`/mrz/symbols?${target}`);
+        return;
+      }
       const opened = globalObject.edgeDocking?.openMigrationPath?.(symbol, { returnUrl: `${globalObject.location.pathname}${globalObject.location.search}`, checkpoint, asKnownAt: legacyTime, ...viewport });
       if (!opened) globalObject.alert?.("The dock window was blocked. Allow pop-ups for EDGE and try again.");
     };
@@ -468,7 +535,7 @@
     };
     canvas.onpointerup = releasePointer;
     canvas.onpointercancel = releasePointer;
-    canvas.onmousemove = (event) => { const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top); canvas.title = hit ? `MRZ #${hit.record.sequence} · ${model.exactTime(hit.record.observed_at)}` : ""; };
+    canvas.onmousemove = (event) => { const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top); const pivot = hit && structuralPivot(hit.record); canvas.title = hit ? `MRZ #${hit.record.sequence}${pivot ? ` · ${pivot.type} (${pivot.maturity})` : ""} · ${model.exactTime(hit.record.observed_at)}` : ""; };
     canvas.onkeydown = (event) => { if (event.key === "Escape") { dismissDetail(); return; } if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return; event.preventDefault(); const recordsNow = visibleRecords(); const selectedIndex = recordsNow.findIndex((record) => record === model.selected); const nextIndex = selectedIndex < 0 ? (event.key === "ArrowLeft" ? recordsNow.length - 1 : 0) : event.key === "ArrowLeft" ? selectedIndex - 1 : selectedIndex + 1; if (nextIndex >= 0 && nextIndex < recordsNow.length) selectRecord(recordsNow[nextIndex]); else shiftWindow(event.key === "ArrowLeft" ? -1 : 1); };
     resizeObserver?.disconnect(); if (typeof globalObject.ResizeObserver === "function") { resizeObserver = new globalObject.ResizeObserver(draw); resizeObserver.observe(byId("#migrationChartScroll")); }
     renderWindowControls();
@@ -507,7 +574,7 @@
     if (model.generated) draw();
   }
 
-  const exported = { mssGeometry, sequenceWindow, showInvestigationSelection, canHidePath, clampWindowStart, collisionAwareIndices, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
+  const exported = { mssGeometry, sequenceWindow, showInvestigationSelection, canHidePath, clampWindowStart, collisionAwareIndices, labelPriority, placeStateLabels, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
   globalObject.edgeMigrationPath = exported;
   if (typeof module === "object" && module.exports) module.exports = exported;
 }(globalThis));

@@ -18,6 +18,7 @@ from app.repository import (
     active_from_row,
     observation_from_row,
     promoted_active_from_row,
+    transition_signature,
 )
 from app.state_engine import replay_symbol
 from app.validation import normalize_symbol
@@ -397,46 +398,6 @@ def reconstructed_path(
         for transition in transitions
         if transition.event_type in {MRZEventType.ACTIVATED, MRZEventType.MIGRATED}
     ]
-
-
-def transition_signature(transition: MRZTransition) -> dict[str, Any]:
-    old = transition.old_mrz
-    new = transition.new_mrz
-    return {
-        "event_key": transition.event_key,
-        "sequence": transition.sequence,
-        "event_type": transition.event_type.value,
-        "symbol": transition.symbol,
-        "route_owner": transition.route_owner.value,
-        "activation_source": new.activation_source.value,
-        "previous_route_owner": (
-            transition.previous_route_owner.value
-            if transition.previous_route_owner
-            else None
-        ),
-        "occurred_at": transition.occurred_at,
-        "trigger_event_id": transition.trigger_event_id,
-        "old_core_mrz_lower": old.core_mrz_lower if old else None,
-        "old_core_mrz_upper": old.core_mrz_upper if old else None,
-        "new_core_mrz_lower": new.core_mrz_lower,
-        "new_core_mrz_upper": new.core_mrz_upper,
-        "new_core_mrz_midpoint": new.core_mrz_midpoint,
-        "structural_location": new.structural_location.value,
-        "confirming_observation_count": new.confirming_observation_count,
-        "old_supporting_observation_count": (
-            old.supporting_observation_count if old else None
-        ),
-        "new_supporting_observation_count": new.supporting_observation_count,
-        "old_formation_started_at": old.formation_started_at if old else None,
-        "old_formation_completed_at": old.formation_completed_at if old else None,
-        "old_formation_duration_seconds": (
-            old.formation_duration_seconds if old else None
-        ),
-        "new_formation_started_at": new.formation_started_at,
-        "new_formation_completed_at": new.formation_completed_at,
-        "new_formation_duration_seconds": new.formation_duration_seconds,
-        "details": transition.details,
-    }
 
 
 def persisted_event_signature(row: Mapping[str, Any]) -> dict[str, Any]:

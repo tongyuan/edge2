@@ -75,6 +75,73 @@
       : groupOpportunity(data, groupId)?.qualifying_members[direction]) || [];
   }
 
+  // Adapt the current read contract to the existing Radar cards and drawers.
+  function unifiedReadout(readout, savedGroups) {
+    const names = new Map(savedGroups.map(({ id, name }) => [String(id), name]));
+    const membership = new Map(savedGroups.map(({ id, members }) => [String(id), members]));
+    const unique = { BUY: new Map(), SELL: new Map() };
+    const events = new Map();
+    const withheld = new Map();
+    const allMembers = new Set();
+    const withOpportunity = new Set();
+    const coverageFor = (members, active, held) => ({
+      verified_active: active, verified_inactive: members - active - held,
+      unavailable: 0, warming_up: 0, reconciliation: held,
+    });
+    const groups = readout.groups.map((group) => {
+      const id = String(group.group_id);
+      const members = membership.get(id) || [];
+      members.forEach((symbol) => allMembers.add(symbol));
+      const label = { id, name: names.get(id) || group.name };
+      for (const symbol of group.reconciliation_members) {
+        if (!withheld.has(symbol)) withheld.set(symbol, { symbol, groups: [] });
+        withheld.get(symbol).groups.push(label);
+      }
+      for (const event of group.mss_events) {
+        if (!events.has(event.mss_id)) events.set(event.mss_id, {
+          ...event, unified: true, pivot_type: event.broken_pivot.classification,
+          pivot_midpoint: event.broken_pivot.midpoint, migration_midpoint: event.trigger.midpoint,
+          groups: [], group_ids: [],
+        });
+        const row = events.get(event.mss_id);
+        row.groups.push(label);
+        row.group_ids.push(id);
+      }
+      const qualifying_members = {};
+      const breadth = {};
+      const evaluation = [];
+      for (const direction of directions) {
+        const count = group.opportunity_counts[direction];
+        breadth[direction] = { verified_count: count, denominator: group.member_count,
+          percentage: group.member_count ? Math.round(100 * count / group.member_count) : 0 };
+        qualifying_members[direction] = group.qualifying_members[direction].map((life) => {
+          const origin = new Map(life.transitions.filter((item) => item.mss_id)
+            .map((item) => [item.mss_id, item.migration]));
+          const row = { ...life, unified: true, groups: [label], supports: life.supports.map((support) => ({
+            ...support, unified: true, symbol: life.symbol,
+            event_type: direction === "BUY" ? "BULLISH_MSS" : "BEARISH_MSS",
+            occurred_at: origin.get(support.mss_id)?.occurred_at,
+          })) };
+          withOpportunity.add(life.symbol);
+          const combined = unique[direction].get(life.opportunity_id);
+          if (combined) combined.groups.push(label);
+          else unique[direction].set(life.opportunity_id, { ...row, groups: [label] });
+          evaluation.push({ symbol: life.symbol, current_opportunity: row });
+          return row;
+        });
+      }
+      return { ...group, breadth, qualifying_members, evaluation,
+        coverage: coverageFor(group.member_count, evaluation.length, group.reconciliation_members.length) };
+    });
+    return { ...readout, unified: true, groups, coverage_complete: !withheld.size,
+      coverage: coverageFor(allMembers.size, withOpportunity.size, withheld.size),
+      reconciliation: [...withheld.values()],
+      unique_symbols: Object.fromEntries(directions.map((direction) => [direction, [...unique[direction].values()]])),
+      tracker: { count: readout.mss_count, records: readout.mss_events.map((event) => events.get(event.mss_id)),
+        groups: Object.fromEntries(groups.map((group) => [String(group.group_id), group.mss_count])) },
+    };
+  }
+
   function verifiedCoverage(coverage) {
     return (coverage?.verified_active || 0) + (coverage?.verified_inactive || 0);
   }
@@ -236,7 +303,7 @@
     const data = options.opportunities;
     const verified = verifiedCoverage(data?.coverage) > 0;
     const opportunityLimitation = !verified ? "Opportunity evidence is unavailable for this scope."
-      : !data.coverage_complete ? "Count covers verified opportunities. Some symbols could not be evaluated." : "";
+      : !data.coverage_complete ? "Some symbols could not be evaluated. See reconciliation evidence." : "";
     for (const direction of directions) {
       const tile = element("div", `radar3-route tone-${direction.toLowerCase()}`);
       const key = direction.toLowerCase();
@@ -319,7 +386,8 @@
       const link = element("a", "radar3-link", "Open →");
       link.href = ui.symbolPath(event.symbol, {
         group: groupId, window: options.window, tab: "map", event: `mss:${event.mss_id}`,
-        event_kind: event.event_type, instrument_id: event.canonical_instrument_id, ...evidence,
+        event_kind: event.event_type,
+        ...(event.unified ? { checkpoint: null, as_known_at: null } : { instrument_id: event.canonical_instrument_id, ...evidence }),
       });
       return link;
     }
@@ -495,10 +563,23 @@
       const open = element("a", "radar3-link", "Open →");
       open.href = ui.symbolPath(member.symbol, { tab: "map", group: group.id, window: options.window, instrument_id: member.instrumentId });
       open.setAttribute("aria-label", `Open ${member.symbol}`);
-      return { cells: [element("strong", "", member.symbol), location,
-        element("span", `tone-${member.migration_structure}`, member.migration_structure_label || locationLabel(member.migration_structure)),
+      const structure = element("span", `tone-${member.migration_structure}`,
+        member.migration_structure_label || locationLabel(member.migration_structure));
+      if (member.migration_regime?.transition) {
+        const transition = member.migration_regime.transition;
+        const id = transition.triggering_mss.mss_id;
+        const link = element("a", "radar3-link", structure.textContent);
+        link.href = ui.symbolPath(member.symbol, { tab: "map", group: group.id, window: options.window,
+          checkpoint: null, as_known_at: null, event: `mss:${id}` });
+        link.title = `Inspect transition · migration #${transition.commencement.sequence}`;
+        structure.replaceChildren(link);
+      }
+      return { cells: [element("strong", "", member.symbol), location, structure,
         development ? element("span", `radar3-breadth-pill tone-${development.toLowerCase()}`, development) : null,
-        member.opportunity ? element("span", `radar3-breadth-pill tone-${member.opportunity.toLowerCase()}`, member.opportunity) : null,
+        member.opportunity ? button(member.opportunity,
+          `radar3-breadth-pill tone-${member.opportunity.toLowerCase()}`,
+          () => options.onDrawer({ type: "group", groupId: String(group.id), symbol: member.symbol, route: member.opportunity }),
+          `group:${group.id}:${member.symbol}:${member.opportunity}`) : null,
         badges, open] };
     }), "radar4-member-table"));
     return panel;
@@ -592,9 +673,9 @@
       control.setAttribute("aria-pressed", String(direction === key));
       controls.append(control);
     }
-    content.append(controls, element("p", "radar3-drawer-summary", "Verified prospective MSS · scoped by event occurrence"));
+    content.append(controls, element("p", "radar3-drawer-summary", "MSS by original occurrence"));
     const selected = direction === "all" ? rows : rows.filter((row) => row.direction === direction);
-    if (!selected.length) content.append(ui.status("empty", "No verified MSS matches this direction."));
+    if (!selected.length) content.append(ui.status("empty", "No MSS matches this direction."));
     else content.append(table(["Symbol", "Canonical MSS evidence", "View"], selected.map((row) => {
       const detail = element("div", "radar3-evidence-stack");
       const pivot = row.pivot_type === "LH" ? "Lower High (LH)" : "Higher Low (HL)";
@@ -602,7 +683,6 @@
         element("span", "", `Broken ${pivot} · ${row.pivot_midpoint}`),
         element("span", "", `Migration midpoint · ${row.migration_midpoint ?? "Unavailable"}`),
         element("span", "", `Occurred · ${time(row.occurred_at)}`),
-        element("span", "", `Verified MSS${row.seal_recorded_at ? ` · Sealed ${time(row.seal_recorded_at)}` : ""}`),
         element("span", "", row.groups.map((item) => item.name).join(", ")));
       return { cells: [element("strong", "", row.symbol), detail, migrationLink(row, options, group?.id)] };
     })));
@@ -620,7 +700,7 @@
     if (!rows.length) {
       content.append(ui.status(count === null ? "unavailable" : "empty",
         count === null ? "Tracker evidence unavailable." : category === "MSS"
-          ? "No verified prospective MSS was recorded in this period." : "No qualifying evidence in this period."));
+          ? "No MSS occurred in this period." : "No qualifying evidence in this period."));
       return;
     }
     if (category === "MSS") {
@@ -744,7 +824,8 @@
   function opportunityDrawer(overview, options, group, heading, content) {
     const { route: direction, groupId } = options.drawer;
     const data = options.opportunities;
-    const rows = opportunityRows(data, direction, groupId);
+    const rows = opportunityRows(data, direction, groupId).filter((row) =>
+      !options.drawer.symbol || row.symbol === options.drawer.symbol);
     const key = direction.toLowerCase();
     heading.classList.add(`tone-${key}`);
     if (group) {
@@ -756,16 +837,41 @@
         element("span", "", `Members · ${value.denominator}`),
         element("span", "", `Qualifying Symbols · ${value.verified_count}`),
         element("strong", `tone-${key}`, `${direction} ${value.verified_count}/${value.denominator} (${value.percentage}%)`));
-      content.append(basis, element("small", "radar3-coverage", coverageText(stats.coverage)));
+      content.append(basis);
+      if (!data.unified || stats.reconciliation_members.length) content.append(element("small", "radar3-coverage",
+        data.unified ? `${stats.reconciliation_members.length} symbols require reconciliation` : coverageText(stats.coverage)));
     } else {
       const count = data[`${key}_groups`];
       const unique = data[`${key}_unique_symbols`];
       heading.textContent = `${direction} Opportunities — Unique Symbols (${unique})`;
       content.append(element("p", "radar3-drawer-summary",
-        `${unique} verified active across ${count} group${count === 1 ? "" : "s"} · ${coverageText(data.coverage)}`));
+        `${unique} active across ${count} group${count === 1 ? "" : "s"}`));
     }
     if (!rows.length) {
       content.append(ui.status("empty", "No qualifying instruments."));
+      return;
+    }
+    if (data.unified) {
+      for (const row of rows) {
+        const section = element("section", "radar3-evidence-stack radar3-opportunity-support");
+        section.append(element("strong", `tone-${key}`, `${row.symbol} · ${direction}`),
+          element("span", "", `Opportunity since ${time(row.commenced_at)} · ${row.intact_support_count} intact supporting MSS`),
+          element("span", "", row.groups.map((item) => item.name).join(", ")));
+        const latest = row.supports.find((item) => item.mss_id === row.latest_supporting_mss_id);
+        if (latest) section.append(namedMssLink(latest, `Latest supporting MSS · ${time(latest.occurred_at)}`, options, groupId));
+        section.append(table(["MSS", "Occurred", "Broken pivot", "Reference price", "Status", "Open"], row.supports.map((support) => {
+          const occurred = element("time", "radar3-support-time");
+          if (support.occurred_at) occurred.dateTime = support.occurred_at;
+          time(support.occurred_at).split(" · ").forEach((part) => occurred.append(element("span", "", part)));
+          const status = element("span", "radar3-evidence-stack", support.structurally_intact ? "Intact" : "Invalidated");
+          if (support.invalidation) {
+            status.append(element("small", "", `Migration #${support.invalidation.sequence} · ${time(support.invalidation.occurred_at)}`));
+          }
+          return { cells: [support.event_type === "BULLISH_MSS" ? "Bullish MSS" : "Bearish MSS", occurred,
+            support.reference.classification, support.reference.midpoint, status, migrationLink(support, options, groupId)] };
+        })));
+        content.append(section);
+      }
       return;
     }
     content.append(table(["Symbol", "Verified opportunity evidence", "View"], rows.map((row) => {
@@ -976,8 +1082,15 @@
     else if (drawer.type === "breadth") structureDrawer(options, group, heading, content);
     else if (drawer.type === "coverage") {
       heading.textContent = "Opportunity Reconciliation";
-      content.append(element("p", "radar3-drawer-summary", coverageText(options.opportunities.coverage)));
+      content.append(element("p", "radar3-drawer-summary", options.opportunities.unified
+        ? `${options.opportunities.reconciliation.length} symbols require reconciliation`
+        : coverageText(options.opportunities.coverage)));
       content.append(table(["Symbol", "Historical evidence", "View"], options.opportunities.reconciliation.map((row) => {
+        if (options.opportunities.unified) {
+          const link = element("a", "radar3-link", "Open →");
+          link.href = ui.symbolPath(row.symbol, { group: row.groups[0]?.id, window: options.window, tab: "map" });
+          return { cells: [row.symbol, "Requires reconciliation", link] };
+        }
         const detail = element("div", "radar3-evidence-stack");
         detail.append(element("strong", "", `${row.formation.direction} · Requires reconciliation`));
         return { cells: [row.symbol, detail, migrationLink(row.formation, options)] };
@@ -1043,7 +1156,7 @@
     return { main, drawer: renderDrawer(overview, options) };
   }
 
-  const api = { groupOpportunity, opportunityRows, verifiedCoverage, coverageText, trackerCount, trackerRows,
+  const api = { unifiedReadout, groupOpportunity, opportunityRows, verifiedCoverage, coverageText, trackerCount, trackerRows,
     activeFilter, filteredGroups, searchedGroups, breadthRows, breadthCoverage, memberEvidence, orderedMembers, render };
   globalObject.edgeGroupRadar = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

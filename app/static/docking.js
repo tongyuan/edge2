@@ -74,6 +74,7 @@
       if (Number.isFinite(Number(context.windowStart))) params.set("migration_start", String(Math.max(0, Math.round(Number(context.windowStart)))));
       if (Number.isFinite(Number(context.windowSize)) && Number(context.windowSize) > 0) params.set("migration_size", String(Math.round(Number(context.windowSize))));
       if (context.selectedEventId) params.set("migration_event", String(context.selectedEventId));
+      if (context.mssEventId) params.set("event", context.mssEventId);
       return `/mrz/symbols?${params}`;
     }
     if (feature !== "opportunity-map") throw new Error(`Unknown dock feature: ${feature}`);

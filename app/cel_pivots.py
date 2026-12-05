@@ -10,7 +10,7 @@ from psycopg2.extras import Json, RealDictCursor
 
 from app.cel import CanonicalEvidenceLedger, Checkpoint
 from app.cel_replay import CanonicalReplay, _ref
-from app.structural_intelligence import _compare
+from app.mss_rules import first_crossing
 from app.validation import normalize_symbol
 
 
@@ -308,18 +308,16 @@ class PivotJournal:
         confirmation = before.lookup[reference["confirmation_event_key"]]
         if min(anchor["evidence"]["publication_no"], confirmation["publication_no"]) <= enabled_after:
             raise IneligibleCrossing("The anchor or confirmation predates the integration boundary")
-        direction = 1 if pivot["pivot_type"] == "LH" else -1
-
-        def side(row: dict) -> int:
-            return _compare(Decimal(row["new_core_mrz_midpoint"]), pivot["midpoint"],
-                            max(row["instrument_tick"], anchor["instrument_tick"]))
-
-        movement = Decimal(trigger["new_core_mrz_midpoint"]) - Decimal(previous["new_core_mrz_midpoint"])
-        if movement * direction <= 0 or side(previous) == direction or side(trigger) != direction:
-            raise IneligibleCrossing("The migration does not establish a first crossing")
+        direction = "BUY" if pivot["pivot_type"] == "LH" else "SELL"
         confirmation_index = before.positions[reference["confirmation_event_key"]]
-        if any(side(row) == direction for row in before.rows[confirmation_index + 1:]):
-            raise IneligibleCrossing("The reference already crossed in published migration history")
+        proof = first_crossing(
+            previous, trigger, {**anchor, "new_core_mrz_midpoint": pivot["midpoint"]},
+            direction, before.rows[confirmation_index + 1:],
+        )
+        if not proof.qualifying:
+            if proof.earlier_crossings:
+                raise IneligibleCrossing("The reference already crossed in published migration history")
+            raise IneligibleCrossing("The migration does not establish a first crossing")
 
     def record_consumption(self, checkpoint: Checkpoint, pivot: dict, pair: tuple[dict, dict]) -> None:
         previous, trigger = pair

@@ -81,8 +81,9 @@
   function symbolPath(symbol, options = {}) {
     const origin = relativePath(options.returnUrl || currentPath());
     const search = new URLSearchParams(globalObject.location?.search || "");
-    const boundary = Object.hasOwn(options, "checkpoint") ? options.checkpoint : search.get("checkpoint");
-    const legacy = Object.hasOwn(options, "as_known_at") ? options.as_known_at : search.get("as_known_at");
+    const exactEvidence = options.event || options.evidence_id || options.version_id || options.development;
+    const boundary = Object.hasOwn(options, "checkpoint") ? options.checkpoint : exactEvidence && search.get("checkpoint");
+    const legacy = Object.hasOwn(options, "as_known_at") ? options.as_known_at : exactEvidence && search.get("as_known_at");
     const target = {
       symbol,
       tab: tabs.includes(options.tab) ? options.tab : "structural",

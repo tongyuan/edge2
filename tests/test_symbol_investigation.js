@@ -24,6 +24,30 @@ const detail = {
   observations: [{ canonical_event_id: "observation", event_type: "BTD_RECLAIM", effective_at: timestamp, price: "144" }],
 };
 
+test("current MSS keeps exact native chart identity and historical support without leaking into a seal", () => {
+  const direct = {
+    mss_id: "first-break", event_type: "BULLISH_MSS", direction: "BUY", occurred_at: timestamp,
+    trigger: { native_key: selected.event_key, midpoint: "144", sequence: 2 },
+    preceding_migration: { native_key: older.event_key },
+    broken_pivot: { native_key: older.event_key, midpoint: "143", classification: "LH" },
+  };
+  const oldLife = { opportunity_id: "closed", supports: [{ mss_id: direct.mss_id,
+    structurally_intact: true, active_lifecycle_eligible: false }], closure: { reason: "opposing_mss" } };
+  const latest = { mss_history: [direct], opportunity_history: [oldLife], current_opportunity: { opportunity_id: "different" } };
+  const history = { states: [older, selected, identical] };
+  const model = investigation.create(detail, history, { mss_history: [event] }, null, latest);
+  const item = investigation.resolve(model, { event: "mss:first-break", kind: "BULLISH_MSS" });
+  assert.equal(item.stateKey, "selected");
+  assert.equal(item.brokenStateKey, "older");
+  assert.equal(item.previousStateKey, "older");
+  assert.equal(item.support.structurally_intact, true);
+  assert.equal(item.currentLifecycle, false);
+  assert.equal(item.exportProof, undefined);
+  assert.equal(investigation.filtered(model.rows, "MSS").length, 1);
+  const earlier = investigation.create(detail, history, { mss_history: [event] });
+  assert.equal(investigation.resolve(earlier, { event: "mss:first-break", kind: "BULLISH_MSS" }), null);
+});
+
 test("MSS joins a sealed trigger and opposing pivot by exact references, never by identical geometry", () => {
   const sealed = {
     native_mrz_references: { older: broken.evidence_id, selected: trigger.evidence_id },

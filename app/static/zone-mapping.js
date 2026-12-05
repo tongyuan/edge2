@@ -2,6 +2,7 @@
   "use strict";
 
   const mrzKinds = new Set(["MRZ_ACTIVATED", "MRZ_MIGRATED"]);
+  const pineTextLimit = 40960;
 
   function timestamp(value) {
     if (value == null) return null;
@@ -375,7 +376,104 @@
       ({ "%": "%25", "|": "%7C", "~": "%7E", "\r": "%0D", "\n": "%0A" })[char]);
   }
 
-  function serialize(scope, { record = null, event = null, investigation = null, now = new Date() } = {}) {
+  function validateUnified(text, symbol) {
+    if (text.length > pineTextLimit) {
+      throw new Error("The complete mapping exceeds 40,960 characters. Select an individual MSS and use Copy Selected. Nothing was copied.");
+    }
+    const invalid = (reason) => { throw new Error(`Invalid EDGEZM evidence: ${reason}. Nothing was copied.`); };
+    const untoken = (value) => {
+      if (value === "~") return null;
+      if (/[\r~]/.test(value) || /%(?!25|7C|7E|0D|0A)/.test(value)) invalid("malformed escape");
+      return value.replace(/%(25|7C|7E|0D|0A)/g, (_, code) =>
+        ({ "25": "%", "7C": "|", "7E": "~", "0D": "\r", "0A": "\n" })[code]);
+    };
+    const fixedTime = (value) => Boolean(value && value.endsWith("-04:00") && timestamp(value) === value);
+    const number = (value) => typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value);
+    const count = (value) => typeof value === "string" && /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
+    const prices = (lower, middle, upper) => [lower, middle, upper].every(number)
+      && compareDecimal(lower, upper) < 0 && compareDecimal(lower, middle) <= 0 && compareDecimal(middle, upper) <= 0;
+    const [header, ...lines] = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").map((line) => line.split("|").map(untoken));
+    if (header[0] !== "EDGEZM" || header[1] !== "3") invalid("unsupported schema version");
+    if (header.length !== 22 || !header[3] || !header[4] || !fixedTime(header[9])
+      || (header[8] !== null && !fixedTime(header[8]))
+      || (header[5] && header[5].split(":")[1] !== header[3])) invalid("header fields");
+    if (symbol && header[3] !== symbol) invalid("instrument mismatch");
+    const full = header[2] === "FULL";
+    if (full ? (header[6] !== "latest" || header[14] || header[15])
+      : (header[2] !== "SELECTED" || !["current", "checkpoint"].includes(header[6]) || header[14] !== "MSS" || !header[15])) {
+      invalid("scope");
+    }
+    const formats = { Z: [15,10], P: [13,12], M: [20,21], C: [13,18], U: [13,13], Q: [null,19], E: [5,20] };
+    const records = Object.fromEntries(Object.keys(formats).map((kind) => [kind, new Map()]));
+    for (const row of lines) {
+      const [kind, id] = row;
+      const [length] = Object.hasOwn(formats, kind) ? formats[kind] : [];
+      if (length === undefined || !id || (length !== null && row.length !== length)
+        || (kind === "Q" && (!count(row[2]) || Number(row[2]) !== row.length - 3))
+        || records[kind].has(id)) invalid("malformed or duplicate record");
+      records[kind].set(id, row);
+    }
+    for (const [kind, [, index]] of Object.entries(formats)) {
+      if (!count(header[index]) || Number(header[index]) !== records[kind].size) invalid("record count mismatch");
+    }
+    for (const row of records.Z.values()) {
+      if (!["MRZ", "NM"].includes(row[2]) || !["BTD", "STR"].includes(row[3]) || !fixedTime(row[4]) || !fixedTime(row[5])
+        || (row[6] && !fixedTime(row[6])) || !prices(row[9], row[8], row[7])) invalid("zone geometry");
+    }
+    for (const row of records.P.values()) {
+      if (records.Z.get(row[2])?.[2] !== "MRZ" || !pivotTypes.has(row[3])
+        || !["confirmed", "developing"].includes(row[4]) || !fixedTime(row[5])
+        || [6,7].some((index) => row[index] !== null && !fixedTime(row[index]))) invalid("pivot reference");
+    }
+    for (const row of records.C.values()) {
+      if (!count(row[2]) || Number(row[2]) < 1 || !mrzKinds.has(row[3]) || !fixedTime(row[4])
+        || !prices(row[5], row[6], row[7]) || !number(row[8]) || compareDecimal(row[8], "0") <= 0
+        || (row[11] !== null && !count(row[11]))
+        || (row[1].startsWith("v:") ? row[1] !== `v:${row[10]}` || !row[9] : !row[1].startsWith(`${header[3]}:`))) {
+        invalid("canonical state reference, symbol or geometry");
+      }
+    }
+    const { U, Q, C, E, M } = records;
+    if (!U.size || U.size !== Q.size || header[17] !== [...U.keys()].at(-1)
+      || (!full && (U.size !== 1 || !U.has(header[15])))) invalid("MSS selection");
+    const usedStates = new Set();
+    const usedProofs = new Set();
+    for (const [id, u] of U) {
+      const q = Q.get(id)?.slice(3) || [];
+      const states = q.map((key) => C.get(key));
+      const [trigger, previous, broken, confirmation, comparison] = [4,5,6,8,9].map((i) => C.get(u[i]));
+      const correctDirection = u[2] === "bullish" ? u[7] === "LH" : u[2] === "bearish" && u[7] === "HL";
+      if (!id.startsWith("mss:") || !correctDirection || !u[11] || !u[12] || !fixedTime(u[3])
+        || !trigger || !previous || !broken || !confirmation || !comparison || states.some((state) => !state)
+        || q.at(-1) !== u[4] || q.at(-2) !== u[5] || ![u[6],u[8],u[9]].every((key) => q.includes(key))
+        || trigger[3] !== "MRZ_MIGRATED" || trigger[4] !== u[3]
+        || q.indexOf(u[9]) >= q.indexOf(u[6]) || q.indexOf(u[6]) >= q.indexOf(u[8])
+        || q.indexOf(u[8]) >= q.indexOf(u[4])
+        || states.some((state, i) => i && (Number(state[2]) <= Number(states[i-1][2])
+          || occurrenceKey(state[4]) <= occurrenceKey(states[i-1][4])))
+        || (u[2] === "bullish" ? compareDecimal(trigger[6], broken[6]) <= 0 : compareDecimal(trigger[6], broken[6]) >= 0)) {
+        invalid("MSS canonical sequence or direction");
+      }
+      for (const key of q) usedStates.add(key);
+      const seal = E.get(id);
+      if (u[10] === "chronological_projection" && !seal && u[11] === "available_canonical_prefix") continue;
+      const proof = seal && M.get(seal[2]);
+      if (u[10] !== "sealed_proof" || !proof || !seal[3] || !fixedTime(seal[4])
+        || proof[2] !== u[2] || proof[3] !== u[3] || proof[19] !== "verified"
+        || !proof[7] || !proof[17] || !proof[18]
+        || !number(proof[6]) || compareDecimal(proof[6], trigger[6]) !== 0
+        || !number(proof[13]) || compareDecimal(proof[13], broken[6]) !== 0
+        || proof[11] !== u[7] || proof[12] !== broken[4] || proof[16] !== confirmation[4]
+        || [[trigger,4,5],[broken,9,10],[confirmation,14,15]].some(([state, logical, version]) =>
+          proof[version] !== state[10] || proof[logical] !== `m:${state[9]}`)) invalid("sealed MSS proof");
+      if (usedProofs.has(seal[2])) invalid("duplicate sealed MSS link");
+      usedProofs.add(seal[2]);
+    }
+    if (usedStates.size !== C.size || usedProofs.size !== M.size || E.size !== M.size) invalid("unreferenced evidence");
+    return { header, records };
+  }
+
+  function serialize(scope, { record = null, event = null, investigation = null, bundles = null, now = new Date() } = {}) {
     const limitations = new Set([...scope.limitations, ...(investigation?.limitations || [])]);
     if (record || investigation) {
       for (const value of limitations) {
@@ -385,7 +483,8 @@
     if (!scope.ticker) limitations.add("ticker_unavailable");
     const items = investigation?.items || (record ? scope.zones.filter((item) => item.record === record) : scope.zones);
     const selectedVersion = event?.version_id || event?.published_reference?.version_id;
-    const sourceMss = investigation?.mss || (record ? scope.mss.filter((shift) =>
+    const sourceMss = bundles ? bundles.flatMap((bundle) => bundle.sealed ? [bundle.sealed] : [])
+      : investigation?.mss || (record ? scope.mss.filter((shift) =>
       shift?.triggerZone === record.id && shift.triggerVersion === selectedVersion) : scope.mss);
     const unavailableMss = sourceMss.filter((shift) => !shift).length;
     if (unavailableMss) limitations.add(`mss_evidence_unavailable=${unavailableMss}`);
@@ -424,15 +523,32 @@
     if (!investigation) zones.sort((a, b) => a.order < b.order ? -1 : a.order > b.order ? 1 : 0);
     if (!zones.length) limitations.add("no_drawable_evidence");
     const selection = investigation?.selection || record?.kind;
-    const header = ["EDGEZM", 2, selection ? "SELECTED" : "FULL", scope.instrument.symbol, scope.instrument.id,
+    const canonical = new Map();
+    const unified = new Map();
+    const sequences = new Map();
+    const seals = new Map();
+    for (const bundle of bundles || []) {
+      for (const state of bundle.states) insert(canonical, state[1], state);
+      insert(unified, bundle.event[1], bundle.event);
+      insert(sequences, bundle.event[1], bundle.sequence);
+      if (bundle.seal) insert(seals, bundle.event[1], bundle.seal);
+    }
+    const header = ["EDGEZM", bundles ? 3 : 2, selection ? "SELECTED" : "FULL", scope.instrument.symbol, scope.instrument.id,
       scope.ticker, selection ? scope.mode : "latest", scope.checkpoint, timestamp(scope.asOf), timestamp(now.toISOString()),
-      zones.length, [...limitations].sort().join(",") || null, uniquePivots.size, uniqueMss.size,
-      selection, investigation?.focus || record?.id, investigation?.origin, shifts.at(-1)?.id].map(token).join("|");
+      zones.length, [...limitations].sort().join(",") || null, uniquePivots.size, bundles ? unified.size : uniqueMss.size,
+      selection, investigation?.focus || record?.id, investigation?.origin,
+      bundles ? bundles.at(-1)?.event[1] : shifts.at(-1)?.id,
+      ...(bundles ? [canonical.size, sequences.size, seals.size, uniqueMss.size] : [])].map(token).join("|");
     const sequenceLine = sequence ? ["S", investigation.focus, sequence.length, ...sequence].map(token).join("|") : null;
+    const lines = [header, ...zones.map(({ line }) => line)];
+    for (const group of [uniquePivots, uniqueMss, canonical, unified, sequences, seals]) {
+      lines.push(...Array.from(group.values(), ({ line }) => line));
+    }
+    if (sequenceLine) lines.push(sequenceLine);
+    const text = lines.join("\n");
+    if (bundles) validateUnified(text, scope.instrument.symbol);
     return {
-      text: [header, ...zones.map(({ line }) => line), ...[...uniquePivots.values()].map(({ line }) => line),
-        ...[...uniqueMss.values()].map(({ line }) => line), ...(sequenceLine ? [sequenceLine] : [])].join("\n"),
-      count: zones.length, pivotCount: uniquePivots.size, mssCount: uniqueMss.size,
+      text, count: zones.length, pivotCount: uniquePivots.size, mssCount: bundles ? unified.size : uniqueMss.size,
       unavailable: (investigation?.unavailable ?? (record ? 0 : scope.omitted || 0)) + unavailableMss + partialMss,
     };
   }
@@ -466,10 +582,8 @@
     status.textContent = "Copying…";
     try {
       const result = await writeClipboard(createPayload);
-      const limit = result.text.length > 40960 ? " Exceeds one Pine text input." : "";
-      const omitted = result.unavailable ? ` · ${result.unavailable} unavailable` : "";
       const shifts = result.mssCount ? ` · ${result.mssCount} MSS` : "";
-      if (isCurrent()) status.textContent = `Copied ${result.count} ${result.count === 1 ? "zone" : "zones"}${shifts}${omitted}.${limit}`;
+      if (isCurrent()) status.textContent = `Copied ${result.count} ${result.count === 1 ? "zone" : "zones"}${shifts}.`;
     } catch (error) {
       if (isCurrent()) status.textContent = error.name === "NotAllowedError"
         ? "Clipboard access was denied. Check browser permissions and try again."
@@ -506,6 +620,128 @@
       scope = readScope(sealed.detail, { ...sealed, ticker: tickerIdentity(symbol, sealed.detail) });
     }
     return serialize(scope, { investigation: mssInvestigation(scope, event.canonical_event_id) });
+  }
+
+  function unifiedLines(event, sequence, references, provenance, sealed = null) {
+    const key = (state) => state?.native_key || (state?.version_id && `v:${state.version_id}`);
+    const id = `mss:${event.mss_id}`;
+    const [trigger, previous, broken, confirmation, comparison] = references;
+    const states = sequence.map((state) => ["C", key(state), state.sequence, state.type, timestamp(state.occurred_at),
+      decimal(state.lower), decimal(state.midpoint), decimal(state.upper), decimal(state.tick),
+      state.evidence_id, state.version_id, state.publication_no, state.trigger_origin]);
+    return {
+      states,
+      event: ["U", id, event.direction === "BUY" ? "bullish" : "bearish", timestamp(event.occurred_at),
+        key(trigger), key(previous), key(broken), event.broken_pivot.classification, key(confirmation), key(comparison),
+        provenance.basis, event.coverage, provenance.detector_version],
+      sequence: ["Q", id, states.length, ...states.map((state) => state[1])],
+      sealed,
+      seal: sealed && ["E", id, sealed.id, sealed.lifecycle, timestamp(sealed.proof.seal_recorded_at)],
+    };
+  }
+
+  async function unifiedBundle(event, readout, get, seals) {
+    const { symbol, canonical_instrument_id: id } = readout;
+    if (!event.mss_id || !id || event.symbol !== symbol || event.canonical_instrument_id !== id
+      || { BUY: "BULLISH_MSS", SELL: "BEARISH_MSS" }[event.direction] !== event.event_type) {
+      throw new Error("The exact MSS does not match the selected instrument or direction.");
+    }
+    const provenance = event.provenance;
+    if (provenance?.basis === "chronological_projection" && !provenance.sealed_proof
+      && event.coverage === "available_canonical_prefix") {
+      const references = [event.trigger, event.preceding_migration, event.broken_pivot, event.confirmation, event.comparison_pivot];
+      for (const ref of references) {
+        const exact = event.supporting_sequence.find((state) => state.native_key === ref.native_key);
+        if (!exact || ["occurred_at", "midpoint", "version_id"].some((field) => exact[field] !== ref[field])) {
+          throw new Error("The canonical MSS sequence could not be matched to its references.");
+        }
+      }
+      return { bundle: unifiedLines(event, event.supporting_sequence, references, provenance) };
+    }
+    const proof = provenance?.sealed_proof;
+    if (provenance?.basis !== "sealed_proof" || !proof?.checkpoint || !proof.mss_id) {
+      throw new Error("The selected MSS has no supported canonical evidence.");
+    }
+    if (!seals.has(proof.checkpoint)) seals.set(proof.checkpoint, loadSealed(symbol, proof.checkpoint, get));
+    const pinned = await seals.get(proof.checkpoint);
+    if (pinned.instrument.id !== id) throw new Error("The MSS belongs to another instrument.");
+    const scope = readScope(pinned.detail, { ...pinned, ticker: tickerIdentity(symbol, pinned.detail) });
+    const investigation = mssInvestigation(scope, `mss:${proof.mss_id}`);
+    const [sealed] = investigation.mss;
+    if (!investigation.origin || investigation.unavailable || sealed.checkpoint !== proof.checkpoint
+      || sealed.direction !== (event.direction === "BUY" ? "bullish" : "bearish")
+      || sealed.occurred !== timestamp(event.occurred_at)
+      || compareDecimal(sealed.midpoint, decimal(event.trigger.midpoint)) !== 0
+      || compareDecimal(sealed.brokenPrice, decimal(event.broken_pivot.midpoint)) !== 0
+      || sealed.brokenType !== event.broken_pivot.classification) {
+      throw new Error("The complete immutable MSS sequence is unavailable at its original checkpoint.");
+    }
+    const states = new Map(pinned.history.states.map((state) => [`m:${state.evidence_id}`, state]));
+    const sequence = investigation.sequence.map((key) => {
+      const state = states.get(key);
+      return { ...state, type: state.event_type, occurred_at: state.observed_at,
+        tick: state.trigger_price_tick, trigger_origin: state.canonical_evidence_ref };
+    });
+    const forVersion = (version) => sequence.find((state) => state.version_id === version);
+    const pivot = qualifiedPivots(pinned.intelligence).get(states.get(sealed.brokenZone)?.event_key);
+    const comparison = sequence.find((state) => state.event_key === pivot?.comparison_event_key);
+    const references = [forVersion(sealed.triggerVersion), forVersion(sealed.proof.previous_migration_version_id),
+      forVersion(sealed.brokenVersion), forVersion(sealed.confirmationVersion), comparison];
+    if (references.some((reference) => !reference)) throw new Error("A sealed MSS reference is missing from its immutable sequence.");
+    const bundle = unifiedLines(event, sequence, references, {
+      ...provenance, detector_version: sealed.proof.detector_version,
+    }, sealed);
+    return { bundle, scope, items: investigation.items };
+  }
+
+  async function readUnified(symbol, scope, get, selectedId = null) {
+    const readout = await get(`/api/mss-intelligence/${encodeURIComponent(symbol)}`);
+    if (readout.symbol !== symbol || !Array.isArray(readout.mss_history)
+      || (scope.instrument.id && scope.instrument.id !== readout.canonical_instrument_id)) {
+      throw new Error("Unified evidence could not be matched to this instrument.");
+    }
+    const entries = selectedId
+      ? readout.mss_history.filter((event) => `mss:${event.mss_id}` === selectedId) : readout.mss_history;
+    if (selectedId && entries.length !== 1) throw new Error("The exact selected MSS is unavailable.");
+    if (new Set(entries.map((event) => event.mss_id)).size !== entries.length) {
+      throw new Error("The MSS inventory contains duplicate identities.");
+    }
+    const seals = new Map();
+    const bundles = await Promise.all(entries.map((event) => unifiedBundle(event, readout, get, seals)));
+    return { bundles, readout };
+  }
+
+  async function loadUnifiedSelected(symbol, event, get, currentScope) {
+    const { bundles: [entry], readout } = await readUnified(symbol, currentScope, get, event.canonical_event_id);
+    const exact = readout.mss_history.find((item) => `mss:${item.mss_id}` === event.canonical_event_id);
+    if (event.trigger && [event.trigger, event.broken_pivot].some((ref, index) => {
+      const latest = index ? exact.broken_pivot : exact.trigger;
+      return ["native_key", "version_id", "midpoint", "occurred_at"].some((field) => ref?.[field] !== latest?.[field]);
+    })) {
+      throw new Error("The selected MSS evidence changed. Reopen the event and retry.");
+    }
+    const scope = { ...(entry.scope || currentScope), instrument: { symbol, id: readout.canonical_instrument_id } };
+    const keys = new Set(entry.bundle.sequence.slice(3));
+    const items = entry.items || scope.zones.filter(({ row }) => keys.has(row.canonical_event_id));
+    const limitations = items.length < keys.size ? ["mss_sequence_zone_projection_incomplete"] : [];
+    return serialize(scope, { bundles: [entry.bundle], investigation: {
+      selection: "MSS", focus: event.canonical_event_id, items, limitations,
+    } });
+  }
+
+  async function loadUnifiedFull(symbol, get, scope) {
+    const { bundles, readout } = await readUnified(symbol, scope, get);
+    if (!bundles.length) return serialize(scope);
+    if ((scope.checkpoint && readout.source_checkpoint && scope.checkpoint !== readout.source_checkpoint)
+      || (scope.asOf && readout.mss_history.some((event) => event.supporting_sequence?.some((state) =>
+        state.native_recorded_at && occurrenceKey(timestamp(state.native_recorded_at)) > occurrenceKey(timestamp(scope.asOf)))))) {
+      throw new Error("The evidence changed while preparing the mapping. Retry Copy Mapping.");
+    }
+    const limitations = new Set(scope.limitations);
+    if (readout.coverage?.status === "reconciliation_required") limitations.add("unified_mss_reconciliation_required");
+    if (readout.unresolved?.length) limitations.add(`unified_mss_unresolved=${readout.unresolved.length}`);
+    return serialize({ ...scope, limitations, instrument: { symbol, id: readout.canonical_instrument_id } },
+      { bundles: bundles.map(({ bundle }) => bundle) });
   }
 
   async function loadLatest(symbol, get) {
@@ -552,7 +788,9 @@
     copy.onclick = () => copyWithFeedback(copy, status, async () => {
       const snapshot = await loadLatest(symbol, get);
       if (!isCurrent()) throw new Error("The selected symbol changed. Nothing was copied.");
-      return serialize(snapshot);
+      const payload = await loadUnifiedFull(symbol, get, snapshot);
+      if (!isCurrent()) throw new Error("The selected symbol changed. Nothing was copied.");
+      return payload;
     }, isCurrent);
     return {
       element: container,
@@ -569,7 +807,8 @@
     };
   }
 
-  const api = { tickerIdentity, tradingViewUrl, timestamp, nearMissEvidence, readScope, latestSnapshot, selectedZone, serialize, loadLatest, loadSelectedMss, mssInvestigation, writeClipboard, copyWithFeedback, controls };
+  const api = { tickerIdentity, tradingViewUrl, timestamp, nearMissEvidence, readScope, latestSnapshot, selectedZone, serialize,
+    loadLatest, loadSelectedMss, loadUnifiedFull, loadUnifiedSelected, validateUnified, mssInvestigation, writeClipboard, copyWithFeedback, controls };
   root.edgeZoneMapping = api;
   if (typeof module === "object" && module.exports) module.exports = api;
 })(globalThis);

@@ -54,6 +54,39 @@ assert.ok((expandedScale.maximum - expandedScale.minimum) > (scale.maximum - sca
 
 assert.deepEqual(path.collisionAwareIndices([0, 12, 100, 112], 30, [3]), [1, 3], "dense optional labels are suppressed while the latest label remains visible");
 
+const confirmed = { type: "LH", maturity: "confirmed" };
+assert.deepEqual([
+  path.labelPriority(null, true), path.labelPriority(confirmed, false),
+  path.labelPriority({ type: "LOW", maturity: "confirmed" }, false),
+  path.labelPriority({ type: "HL", maturity: "developing" }, false),
+  path.labelPriority(null, false),
+], [0, 1, 2, 3, 4]);
+
+const label = { index: 0, x: 60, y: 59, half: 23, side: -1, preferred: 40, priority: 1 };
+const bounds = { left: 4, right: 116, top: 32, bottom: 50 };
+const ordinary = { ...label, index: 7, priority: 4 };
+assert.deepEqual(path.placeStateLabels([ordinary, label], [], bounds).map((item) => item.index),
+  [0], "an ordinary state number cannot displace a confirmed pivot");
+const selected = { ...ordinary, priority: 0 };
+assert.deepEqual(path.placeStateLabels([label, selected], [], bounds).map((item) => item.index),
+  [7], "selected evidence takes precedence over an unselected confirmed pivot");
+assert.equal(path.placeStateLabels([label], [], bounds, [
+  { middle: 60, top: 40, half: 30, halfHeight: 10 },
+]).length, 0, "the reserved MSS callout is never covered");
+
+const spacious = { ...bounds, top: 4, bottom: 110 };
+const closeLabels = [
+  { ...label, x: 12 },
+  { ...label, index: 1, x: 28, side: 1, preferred: 78 },
+];
+const positions = path.placeStateLabels(closeLabels, [
+  { x: 12, y: 59, radius: 6 }, { x: 28, y: 59, radius: 6 },
+], spacious);
+assert.equal(positions.length, 2, "vertically separated pivots coexist even at nearly the same x");
+assert.equal(positions[0].top, 78, "HL keeps the below-midpoint preference");
+assert.equal(positions[1].top, 40, "LH keeps the above-midpoint preference");
+assert.ok(positions.every((placed) => placed.middle - placed.half >= spacious.left));
+
 assert.equal(path.canHidePath(false), true, "the embedded symbol workspace can hide its generated path");
 assert.equal(path.canHidePath(true), false, "the docked chart never reveals unrelated symbol-workspace content");
 const detail = { hidden: false };

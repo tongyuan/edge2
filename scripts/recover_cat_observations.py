@@ -48,9 +48,13 @@ class Packet:
 
 def load_packets(path: Path):
     content = path.read_bytes()
+    return validate_cat_rows(csv.DictReader(io.StringIO(content.decode("utf-8-sig")))), sha256(content).hexdigest()
+
+
+def validate_cat_rows(rows):
     originals = {item["event_id"]: item for item in json.loads(SOURCE.read_text(), parse_float=Decimal)}
     packets = {}
-    for row in csv.DictReader(io.StringIO(content.decode("utf-8-sig"))):
+    for row in rows:
         original = json.loads(row["Description"], parse_float=Decimal)
         event_id = original["event_id"]
         if (event_id in packets or original != originals.get(event_id)
@@ -65,7 +69,7 @@ def load_packets(path: Path):
         packets[event_id] = Packet(original, base, row["Time"], tags)
     if set(packets) != EXPECTED_DELIVERIES.keys():
         raise ValueError("CSV must contain the three exact, approved original deliveries")
-    return sorted(packets.values(), key=lambda item: item.base.observed_at), sha256(content).hexdigest()
+    return sorted(packets.values(), key=lambda item: item.base.observed_at)
 
 
 def _json(value):

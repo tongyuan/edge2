@@ -18,11 +18,12 @@ from psycopg2.extras import RealDictCursor
 from app import cel
 from app import cel_capture
 from app.cel import CanonicalEvidenceLedger, Checkpoint
-from app.cel_capture import CelIntegrityError, open_capture, writer_epoch
+from app.cel_capture import CelIntegrityError, capture_revision, open_capture, writer_epoch
 from app.db import apply_migrations, transaction
 from app.domain import Route
 from app.reconciliation import DerivedStateReconciler
-from app.repository import EdgeRepository
+from app.notifications import NotificationRepository
+from app.repository import EdgeRepository, observation_from_row
 from app.state_engine import replay_symbol
 from tests.db_support import clean
 from tests.test_operator_promotion import NEAR_MISS_PRICES
@@ -76,18 +77,23 @@ class CanonicalEvidenceLedgerTests(unittest.TestCase):
         self.assertEqual(before_activation["verification"], "prospective")
         self.assertEqual(sum(ref["role"] == "formation_member" for ref in before_activation["supports"]), 4)
         self.assertEqual(self.ledger.mrz_states(baseline, "CELTEST"), [])
-        native_id = self.scalar("SELECT id FROM mrz_events WHERE sequence = 1")
+        native_activation = self.scalar("SELECT ROW(id, created_at)::text FROM mrz_events WHERE sequence = 1")
         for index, price in enumerate(("110.3", "110.5", "120", "120.2", "120.4", "120.6"), 5):
             self.ingest(index, price)
         before = self.drain()
         states = self.ledger.mrz_states(before, "CELTEST")
-        self.assertNotEqual(native_id, self.scalar("SELECT id FROM mrz_events WHERE sequence = 1"))
+        self.assertEqual(native_activation, self.scalar("SELECT ROW(id, created_at)::text FROM mrz_events WHERE sequence = 1"))
+        native_migration_id = self.scalar("SELECT id FROM mrz_events WHERE sequence = 2")
+        migration_known_at = self.scalar("SELECT created_at FROM mrz_events WHERE sequence = 2")
         self.assertEqual(states[0], before_activation)
         self.assertEqual(states[1]["payload"]["native"]["old_supporting_observation_count"], 6)
         self.assertEqual(states[1]["payload"]["state"]["instrument_tick"], "0.01")
         self.assertTrue(any(ref["support_version_id"] == states[0]["version_id"] for ref in states[1]["supports"]))
         self.ingest(99, "110.25", observed_at=BASE_TIME + timedelta(seconds=4.5))
         after = self.drain()
+        self.assertEqual(native_activation, self.scalar("SELECT ROW(id, created_at)::text FROM mrz_events WHERE sequence = 1"))
+        self.assertEqual(native_migration_id, self.scalar("SELECT id FROM mrz_events WHERE sequence = 2"))
+        self.assertGreater(self.scalar("SELECT created_at FROM mrz_events WHERE sequence = 2"), migration_known_at)
         migration = self.ledger.mrz_states(after, "CELTEST")[1]
         self.assertEqual(migration["evidence_id"], states[1]["evidence_id"])
         self.assertEqual(migration["parent_version_id"], states[1]["version_id"])
@@ -102,6 +108,104 @@ class CanonicalEvidenceLedgerTests(unittest.TestCase):
         support = self.ledger.read(after, version_id=migration["supports"][0]["support_version_id"])[0]
         self.assertEqual(support["kind"], "OBSERVATION")
         self.assertEqual(self.ledger.reconcile()["source_mismatches"], [])
+
+    def test_renumbering_preserves_native_identity_and_knowledge_time(self):
+        self.ledger.start_baseline()
+        self.activation()
+        before = self.drain()
+        row = self.scalar("SELECT ROW(id, created_at)::text FROM mrz_events")
+        old_evidence = self.ledger.mrz_states(before, "CELTEST")
+        with transaction(self.url) as conn, conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            epoch = writer_epoch(cursor, "CELTEST")
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended('CELTEST', 0))")
+            cursor.execute("SELECT * FROM observations WHERE symbol='CELTEST'")
+            observations = tuple(map(observation_from_row, cursor.fetchall()))
+            original = replay_symbol(observations)
+            renumbered = replace(original, transitions=(replace(original.transitions[0], sequence=2),))
+            self.repository._replace_derived_state(cursor, renumbered)
+            capture = open_capture(cursor, epoch, "reconcile", "reconcile:test-renumbering")
+            capture_revision(cursor, capture, "CELTEST", observations, renumbered, None)
+        self.assertEqual(self.scalar("SELECT sequence FROM mrz_events"), 2)
+        self.assertEqual(row, self.scalar("SELECT ROW(id, created_at)::text FROM mrz_events"))
+        self.assertEqual(self.ledger.mrz_states(self.drain(), "CELTEST"), old_evidence)
+
+    def recover_observation(self, packet, *, interrupt=False):
+        with transaction(self.url) as conn, conn.cursor(cursor_factory=RealDictCursor) as cursor:
+            epoch = writer_epoch(cursor, packet.symbol)
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (packet.symbol,))
+            outcome = self.repository._ingest(
+                packet, Decimal("0.01"), connection=conn, historical_recovery=True,
+            )
+            if outcome.duplicate:
+                return False
+            cursor.execute("SELECT * FROM observations WHERE symbol=%s", (packet.symbol,))
+            observations = tuple(map(observation_from_row, cursor.fetchall()))
+            capture = open_capture(cursor, epoch, "late", f"historical-rehearsal:{packet.event_id}")
+            capture_revision(cursor, capture, packet.symbol, observations, outcome.replay, None,
+                             recovered_observation_ids=(packet.event_id,))
+            if interrupt:
+                raise RuntimeError("interrupted historical recovery")
+        return True
+
+    def test_historical_observation_retimes_migration_without_replacing_its_activation(self):
+        self.ledger.start_baseline()
+        self.activation()
+        for index, price in enumerate(("120.2", "120.4", "120.6", "120.8"), 6):
+            self.ingest(index, price)
+        before = self.drain()
+        activation, later_migration = self.ledger.mrz_states(before, "CELTEST")
+        old_activation_row = self.scalar("SELECT ROW(id, created_at)::text FROM mrz_events WHERE sequence=1")
+        inbox = NotificationRepository(self.url)
+        inbox.reconcile_notifiable_events()
+        packet = payload(5, "120", symbol="CELTEST")
+        self.assertTrue(self.recover_observation(packet))
+        after = self.drain()
+        same_activation, earlier_migration = self.ledger.mrz_states(after, "CELTEST")
+        self.assertEqual(activation, same_activation)
+        self.assertEqual(self.scalar("SELECT ROW(id, created_at)::text FROM mrz_events WHERE sequence=1"), old_activation_row)
+        self.assertLess(earlier_migration["occurred_at"], later_migration["occurred_at"])
+        self.assertNotEqual(earlier_migration["evidence_id"], later_migration["evidence_id"])
+        self.assertEqual(self.ledger.read(after, evidence_id=later_migration["evidence_id"])[0]["effect"], "retract")
+        self.assertEqual(self.ledger.mrz_states(before, "CELTEST"), [activation, later_migration])
+        self.assertEqual(inbox.reconcile_notifiable_events(), [])
+
+    def test_historical_near_miss_is_recorded_without_notification(self):
+        self.ledger.start_baseline()
+        for index, price in enumerate(NEAR_MISS_PRICES[:3], 1):
+            self.ingest(index, price, ipda_low="800", ipda_high="1600")
+        self.drain()
+        packet = payload(4, NEAR_MISS_PRICES[3], symbol="CELTEST", ipda_low="800", ipda_high="1600")
+        self.assertTrue(self.recover_observation(packet))
+        self.drain()
+        self.assertEqual(self.scalar("SELECT count(*) FROM mrz_events"), 0)
+        self.assertEqual(self.scalar("SELECT count(*) FROM current_production_near_miss_episodes WHERE NOT deliverable"), 1)
+        self.assertEqual(NotificationRepository(self.url).reconcile_notifiable_events(), [])
+
+    def test_historical_mrz_capture_is_not_notifiable_before_or_after_publication(self):
+        baseline = self.ledger.start_baseline()
+        for index, price in enumerate(("110", "110.2", "110.4"), 1):
+            self.ingest(index, price)
+        self.drain()
+        historical = payload(4, "110.6", symbol="CELTEST")
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted historical recovery"):
+            self.recover_observation(historical, interrupt=True)
+        self.assertEqual(self.scalar("SELECT count(*) FROM observations"), 3)
+        self.assertIsNone(self.ledger.publish_next())
+        self.assertTrue(self.recover_observation(historical))
+        self.assertFalse(self.recover_observation(historical))
+        inbox = NotificationRepository(self.url)
+        self.assertEqual(inbox.reconcile_notifiable_events(), [])
+        self.assertEqual(inbox.reconcile_notifiable_events(historical.event_id), [])
+        seal = self.drain()
+        self.assertEqual(self.ledger.mrz_states(baseline, "CELTEST"), [])
+        self.assertEqual(len(self.ledger.mrz_states(seal, "CELTEST")), 1)
+        self.assertEqual(inbox.reconcile_notifiable_events(), [])
+        self.assertEqual(inbox.reconcile_mss_notifications(), [])
+        self.assertEqual(self.scalar("SELECT count(*) FROM web_push_delivery_attempts"), 0)
+        self.activation(symbol="LIVE")
+        self.assertEqual(len(inbox.reconcile_notifiable_events()), 1)
+        self.assertEqual(self.scalar("SELECT symbol FROM web_push_notifications"), "LIVE")
 
     def test_late_replay_can_retract_an_obsolete_origin(self):
         self.ledger.start_baseline()

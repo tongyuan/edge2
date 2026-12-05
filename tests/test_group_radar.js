@@ -2,6 +2,32 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const radar = require("../app/static/group-radar.js");
 
+test("unified Radar keeps two supports in one current opportunity across overlapping groups", () => {
+  const event = { mss_id: "newer", symbol: "EXAMPLE", trigger: { midpoint: "2390" },
+    broken_pivot: { classification: "HL", midpoint: "2350" } };
+  const life = { symbol: "EXAMPLE", opportunity_id: "opportunity", direction: "SELL",
+    commenced_at: "2026-10-16T01:18:00Z", intact_support_count: 1,
+    supports: [{ mss_id: "earlier", structurally_intact: true }, { mss_id: "newer", structurally_intact: false }],
+    transitions: [
+      { mss_id: "earlier", migration: { occurred_at: "2026-10-16T01:18:00Z" } },
+      { mss_id: "newer", migration: { occurred_at: "2026-11-25T03:00:00Z" } },
+    ] };
+  const saved = ["1", "2"].map((id) => ({ id, name: id, members: ["EXAMPLE"] }));
+  const source = { sell_unique_symbols: 1, sell_groups: 2, mss_count: 1, mss_events: [event],
+    groups: saved.map(({ id, name }) => ({ group_id: id, name, member_count: 1,
+      qualifying_members: { BUY: [], SELL: [life] }, opportunity_counts: { BUY: 0, SELL: 1 },
+      reconciliation_members: [], mss_count: 1, mss_events: [event] })) };
+  const view = radar.unifiedReadout(source, saved);
+  assert.equal(view.sell_unique_symbols, 1);
+  assert.equal(view.unique_symbols.SELL.length, 1);
+  assert.equal(view.unique_symbols.SELL[0].groups.length, 2);
+  assert.equal(view.unique_symbols.SELL[0].intact_support_count, 1);
+  assert.deepEqual(view.unique_symbols.SELL[0].supports.map((item) => [item.mss_id, item.structurally_intact, item.occurred_at]),
+    [["earlier", true, "2026-10-16T01:18:00Z"], ["newer", false, "2026-11-25T03:00:00Z"]]);
+  assert.equal(view.tracker.records.length, 1);
+  assert.deepEqual(view.tracker.records[0].group_ids, ["1", "2"]);
+});
+
 const groups = [{ id: 1, name: "AI Clouds" }, { id: 2, name: "Semi" }, { id: 3, name: "Indices" }];
 const buy = { canonical_instrument_id: "instrument-a", symbol: "AMD", groups: [groups[0], groups[1]] };
 const sell = { canonical_instrument_id: "instrument-b", symbol: "NVDA", groups: [groups[0]] };

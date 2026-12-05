@@ -490,6 +490,7 @@ def _structural_intelligence_report(
     rows: Sequence[Mapping[str, Any]],
     comparison_at: datetime,
     as_of: datetime,
+    regimes: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build one authoritative group view from complete per-symbol MRZ history."""
     by_symbol: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
@@ -504,6 +505,9 @@ def _structural_intelligence_report(
     counts = {key: 0 for key in ("ascending", "descending", "transitional", "undetermined")}
     developments = []
     for symbol, result in classifications.items():
+        if regimes is not None and (regime := regimes.get(symbol)):
+            result.update(migration_structure=regime["category"], migration_structure_label=regime["label"],
+                          migration_regime=regime)
         counts[result["migration_structure"]] += 1
         development = result.get("latest_development")
         if not development or not development.get("first_known_time"):
@@ -552,7 +556,8 @@ def _structural_intelligence_report(
         },
         "symbols": classifications,
         "developments": developments,
-        "classification_basis": "complete_canonical_mrz_history_as_known_at",
+        "classification_basis": ("candidate_persistent_migration_regime" if regimes is not None
+                                 else "complete_canonical_mrz_history_as_known_at"),
         "membership_semantics": "current_membership_at_snapshot",
     }
 
@@ -1412,6 +1417,7 @@ def build_named_group_evidence(
             inputs.get("structural_history_events", ()),
             comparison_at,
             inputs["as_of"],
+            inputs.get("migration_regimes"),
         )
         evidence_times.extend(
             datetime.fromisoformat(item["first_known_time"].replace("Z", "+00:00"))
@@ -1670,6 +1676,8 @@ def _summary_group(detail: Mapping[str, Any]) -> dict[str, Any]:
             "location_label": member["location_label"],
             "migration_structure": member["migration_structure"],
             "migration_structure_label": member["structural_intelligence"].get("migration_structure_label"),
+            **({"migration_regime": member["structural_intelligence"]["migration_regime"]}
+               if "migration_regime" in member["structural_intelligence"] else {}),
             "latest_activity_at": latest_activity.get(member["symbol"]),
         } for member in detail["members"]],
         "migration_structure": (

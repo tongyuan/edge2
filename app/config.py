@@ -68,6 +68,7 @@ class Settings:
     cel_replay_enabled: bool = False
     cel_publisher_enabled: bool = False
     operator_password: str | None = None
+    migration_regime_candidate: bool = False
 
     @property
     def production_cel_reads(self) -> bool:
@@ -112,6 +113,8 @@ class Settings:
             web_push_vapid_subject=vapid_subject,
             cel_replay_enabled=env_bool("EDGE2_CEL_REPLAY_ENABLED", False),
             cel_publisher_enabled=env_bool("EDGE2_CEL_PUBLISHER_ENABLED", False),
+            migration_regime_candidate=app_env in {"development", "test", "production"}
+            and env_bool("EDGE2_MIGRATION_REGIME_CANDIDATE", False),
             operator_password=os.getenv("EDGE2_OPERATOR_PASSWORD", "").strip() or None,
         )
         if app_env == "production":

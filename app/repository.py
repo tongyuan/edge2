@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Mapping, Sequence
 
-from psycopg2 import errors
+from psycopg2 import errors, sql
 from psycopg2.extras import Json, RealDictCursor
 
 from app.activation_feasibility import current_production_near_misses
@@ -439,6 +439,46 @@ def observation_from_row(row: Mapping[str, Any]) -> Observation:
         observed_at=row["observed_at"],
         received_at=row["received_at"],
     )
+
+
+def transition_signature(transition: MRZTransition) -> dict[str, Any]:
+    old = transition.old_mrz
+    new = transition.new_mrz
+    return {
+        "event_key": transition.event_key,
+        "sequence": transition.sequence,
+        "event_type": transition.event_type.value,
+        "symbol": transition.symbol,
+        "route_owner": transition.route_owner.value,
+        "activation_source": new.activation_source.value,
+        "previous_route_owner": (
+            transition.previous_route_owner.value
+            if transition.previous_route_owner
+            else None
+        ),
+        "occurred_at": transition.occurred_at,
+        "trigger_event_id": transition.trigger_event_id,
+        "old_core_mrz_lower": old.core_mrz_lower if old else None,
+        "old_core_mrz_upper": old.core_mrz_upper if old else None,
+        "new_core_mrz_lower": new.core_mrz_lower,
+        "new_core_mrz_upper": new.core_mrz_upper,
+        "new_core_mrz_midpoint": new.core_mrz_midpoint,
+        "structural_location": new.structural_location.value,
+        "confirming_observation_count": new.confirming_observation_count,
+        "old_supporting_observation_count": (
+            old.supporting_observation_count if old else None
+        ),
+        "new_supporting_observation_count": new.supporting_observation_count,
+        "old_formation_started_at": old.formation_started_at if old else None,
+        "old_formation_completed_at": old.formation_completed_at if old else None,
+        "old_formation_duration_seconds": (
+            old.formation_duration_seconds if old else None
+        ),
+        "new_formation_started_at": new.formation_started_at,
+        "new_formation_completed_at": new.formation_completed_at,
+        "new_formation_duration_seconds": new.formation_duration_seconds,
+        "details": transition.details,
+    }
 
 
 def active_from_row(row: Mapping[str, Any] | None) -> ActiveMRZ | None:
@@ -1974,59 +2014,45 @@ class EdgeRepository:
             self._rebuild_tradedesk_trade_result(cursor, str(row["entry_id"]))
 
     def _replace_derived_state(self, cursor: RealDictCursor, replay: ReplayResult) -> None:
-        cursor.execute("DELETE FROM mrz_events WHERE symbol = %s", (replay.symbol,))
-        for transition in replay.transitions:
-            old = transition.old_mrz
-            new = transition.new_mrz
+        cursor.execute("SELECT * FROM mrz_events WHERE symbol = %s", (replay.symbol,))
+        existing = cursor.fetchall()
+        # Native keys carry a display sequence. Match by transition origin so
+        # renumbering does not make an unchanged fact newly known.
+        def origin(row):
+            return row["event_type"], row["trigger_event_id"], row["activation_source"]
+
+        prior = {origin(row): row for row in existing}
+        projected = [transition_signature(item) for item in replay.transitions]
+        if len(prior) != len(existing) or len({origin(row) for row in projected}) != len(projected):
+            raise ValueError(f"Ambiguous native MRZ transition origin for {replay.symbol}")
+
+        keep_ids = set()
+        inserts = []
+        for row in projected:
+            old = prior.get(origin(row))
+            unchanged = old is not None and all(
+                old[key] == value for key, value in row.items() if key not in {"event_key", "sequence"}
+            )
+            if unchanged and old["event_key"] == row["event_key"] and old["sequence"] == row["sequence"]:
+                keep_ids.add(old["id"])
+                continue
+            inserts.append((row, old["id"] if old else None, old["created_at"] if unchanged else None))
+
+        removed = [row["id"] for row in existing if row["id"] not in keep_ids]
+        if removed:
+            # Remove superseded slots before writing so renumbering cannot
+            # collide with the unique (symbol, sequence) index.
+            cursor.execute("DELETE FROM mrz_events WHERE id = ANY(%s)", (removed,))
+        for row, old_id, first_known_at in inserts:
+            columns = sql.SQL(", ").join(map(sql.Identifier, row))
+            placeholders = sql.SQL(", ").join([sql.Placeholder()] * len(row))
             cursor.execute(
-                """
-                INSERT INTO mrz_events (
-                    event_key, sequence, event_type, symbol, route_owner,
-                    activation_source,
-                    previous_route_owner, occurred_at, trigger_event_id,
-                    old_core_mrz_lower, old_core_mrz_upper,
-                    new_core_mrz_lower, new_core_mrz_upper, new_core_mrz_midpoint,
-                    structural_location, confirming_observation_count,
-                    old_supporting_observation_count, new_supporting_observation_count,
-                    old_formation_started_at, old_formation_completed_at,
-                    old_formation_duration_seconds,
-                    new_formation_started_at, new_formation_completed_at,
-                    new_formation_duration_seconds,
-                    details
-                )
-                VALUES (
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s
-                )
-                """,
-                (
-                    transition.event_key,
-                    transition.sequence,
-                    transition.event_type.value,
-                    transition.symbol,
-                    transition.route_owner.value,
-                    new.activation_source.value,
-                    transition.previous_route_owner.value if transition.previous_route_owner else None,
-                    transition.occurred_at,
-                    transition.trigger_event_id,
-                    old.core_mrz_lower if old else None,
-                    old.core_mrz_upper if old else None,
-                    new.core_mrz_lower,
-                    new.core_mrz_upper,
-                    new.core_mrz_midpoint,
-                    new.structural_location.value,
-                    new.confirming_observation_count,
-                    old.supporting_observation_count if old else None,
-                    new.supporting_observation_count,
-                    old.formation_started_at if old else None,
-                    old.formation_completed_at if old else None,
-                    old.formation_duration_seconds if old else None,
-                    new.formation_started_at,
-                    new.formation_completed_at,
-                    new.formation_duration_seconds,
-                    Json(transition.details),
-                ),
+                sql.SQL("""
+                    INSERT INTO mrz_events (id, created_at, {})
+                    VALUES (COALESCE(%s, nextval(pg_get_serial_sequence('mrz_events', 'id'))),
+                            COALESCE(%s, clock_timestamp()), {})
+                    """).format(columns, placeholders),
+                (old_id, first_known_at, *(Json(value) if key == "details" else value for key, value in row.items())),
             )
 
         active = replay.active_mrz

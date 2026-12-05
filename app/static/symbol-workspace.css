@@ -47,6 +47,21 @@
 .symbol-summary-pair dt { margin: 0 0 4px; color: #bacbd7; font-size: .69rem; }
 .symbol-summary-pair dd { margin: 0; font-size: .8rem; font-weight: 700; overflow-wrap: anywhere; }
 .symbol-data-line { display: block; margin-top: 2px; color: #c3d4df; }
+.symbol-regime-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.symbol-regime-link:hover, .symbol-regime-link:focus-visible {
+  color: #89e6d1;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+.symbol-regime-link:focus-visible { outline: 1px solid currentColor; outline-offset: 3px; }
 .symbol-data-badge {
   display: inline-block;
   padding: 1px 8px;

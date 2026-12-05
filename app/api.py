@@ -22,6 +22,7 @@ from app.activation_feasibility import ActivationFeasibilityService
 from app.cel import CanonicalEvidenceLedger, Checkpoint
 from app.cel_capture import CelIntegrityError, json_text
 from app.cel_opportunities import OpportunityEvidence
+from app.unified_mss import UnifiedMssEvidence
 from app.cel_replay import CanonicalReplay, legacy_verification
 from app.concentration import MIN_CLUSTER_OBSERVATIONS
 from app.config import Settings
@@ -124,6 +125,9 @@ def create_app(
 ) -> FastAPI:
     resolved = settings or Settings.from_env()
     operator_password = resolved.operator_password if resolved.app_env == "production" else None
+    candidate_regime = resolved.migration_regime_candidate and resolved.cel_replay_enabled and (
+        resolved.app_env in {"development", "test"} or resolved.production_cel_reads
+    )
     configure_logging(resolved.log_level)
     repository = EdgeRepository(resolved.database_url)
     stdev_repository = StdevEvidenceRepository(resolved.database_url)
@@ -520,6 +524,10 @@ def create_app(
             headers={"Cache-Control": "no-store, max-age=0"},
         )
 
+    def current_group_regimes(inputs):
+        members = {symbol for group in inputs["groups"] for symbol in group["members"]}
+        return UnifiedMssEvidence(evidence_ledger()).read(regime_symbols=members)
+
     @application.get("/api/group-evidence")
     def all_group_evidence(
         window: str = Query("24H", pattern=r"^(24H|5D|20D)$"),
@@ -529,6 +537,8 @@ def create_app(
             inputs = repository.group_evidence_inputs(window)
             if inputs is None:
                 raise RuntimeError("all-groups snapshot unexpectedly missing")
+            if candidate_regime and checkpoint is None:
+                inputs["migration_regimes"] = current_group_regimes(inputs)
             payload = build_all_groups_evidence(inputs)
             observations = inputs["location_observations"]
             selected = None
@@ -567,6 +577,8 @@ def create_app(
             inputs = repository.group_evidence_inputs(window, group_id=group_id)
             if inputs is None:
                 raise HTTPException(status_code=404, detail="group_not_found")
+            if candidate_regime:
+                inputs["migration_regimes"] = current_group_regimes(inputs)
             payload = build_named_group_evidence(inputs, inputs["groups"][0])
         except HTTPException:
             raise
@@ -597,6 +609,11 @@ def create_app(
             payload = replay.intelligence() if replay else repository.structural_intelligence(symbol, as_known_at=as_known_at)
             if not replay:
                 payload["evidence_snapshot"] = legacy_verification(as_known_at)
+            if candidate_regime and not replay and as_known_at is None:
+                regime = unified_mss_response(symbol)["migration_regime"]
+                payload.update(migration_structure=regime["category"], migration_structure_label=regime["label"],
+                               migration_regime=regime,
+                               classification_basis="candidate_persistent_migration_regime")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception:
@@ -1188,6 +1205,46 @@ def create_app(
         if tracker_as_of is not None and (tracker_window is None or tracker_as_of.utcoffset() is None):
             raise HTTPException(status_code=400, detail="A timezone-aware tracker cutoff requires a tracker period")
         return opportunity_response(checkpoint, tracker_window=tracker_window, tracker_as_of=tracker_as_of)
+
+    def unified_mss_response(symbol: str | None = None, *, window: str = "24H",
+                             activity_as_of: datetime | None = None) -> dict:
+        if activity_as_of is not None and activity_as_of.utcoffset() is None:
+            raise HTTPException(status_code=400, detail="MSS activity cutoff must include a timezone")
+        try:
+            return UnifiedMssEvidence(evidence_ledger()).read(
+                symbol, window=window, activity_as_of=activity_as_of,
+                include_regime=candidate_regime and symbol is not None)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="checkpoint_not_found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except CelIntegrityError as exc:
+            LOGGER.exception("Unified MSS canonical evidence integrity failure")
+            raise HTTPException(status_code=503, detail="canonical_evidence_unavailable") from exc
+
+    @application.get("/api/mss-intelligence/{symbol}")
+    def unified_symbol_mss(symbol: str, checkpoint: Literal["latest"] = Query("latest")) -> JSONResponse:
+        return JSONResponse(unified_mss_response(symbol), headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/mss-intelligence/{symbol}/events/{mss_id}")
+    def unified_mss_event(symbol: str, mss_id: UUID, checkpoint: Literal["latest"] = Query("latest")) -> JSONResponse:
+        result = unified_mss_response(symbol)
+        event = next((item for item in result["mss_history"] if item["mss_id"] == str(mss_id)), None)
+        if event is None:
+            raise HTTPException(status_code=404, detail="mss_event_not_found")
+        supports = [support for lifecycle in result["opportunity_history"] for support in lifecycle["supports"]
+                    if support["mss_id"] == str(mss_id)]
+        return JSONResponse({"event": event, "supports": supports, "coverage": result["coverage"],
+                             "source_checkpoint": result["source_checkpoint"]}, headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/group-mss-intelligence")
+    def unified_group_mss(
+        window: Literal["24H", "5D", "20D"] = Query("24H"),
+        activity_as_of: datetime | None = Query(None),
+        checkpoint: Literal["latest"] = Query("latest"),
+    ) -> JSONResponse:
+        return JSONResponse(unified_mss_response(window=window, activity_as_of=activity_as_of),
+                            headers={"Cache-Control": "no-store"})
 
     @application.get("/api/group-structure-breadth")
     def group_structure_breadth(

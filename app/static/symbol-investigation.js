@@ -33,7 +33,30 @@
         && canonicalDecimal(sealed[key]) !== null && canonicalDecimal(sealed[key]) === canonicalDecimal(state[key]));
   }
 
-  function create(detail, history, opportunity, sealedHistory = null) {
+  function unifiedMssRows(readout, states, referenceState = () => null) {
+    const native = new Map(states.map((state) => [state.event_key, state]));
+    const reference = (ref) => ref && (native.get(ref.native_key) || referenceState(ref));
+    const supportById = new Map((readout.opportunity_history || []).flatMap((life) =>
+      life.supports.map((support) => [support.mss_id, { support, life }])));
+    return readout.mss_history.map((event) => {
+      const trigger = reference(event.trigger);
+      const broken = reference(event.broken_pivot);
+      const previous = reference(event.preceding_migration);
+      const entry = supportById.get(event.mss_id);
+      const sealed = event.provenance?.sealed_proof;
+      return { ...event, unified: true, canonical_event_id: `mss:${event.mss_id}`, category: "MSS",
+        effective_at: event.occurred_at, known_at: sealed?.seal_recorded_at,
+        stateKey: trigger?.event_key, brokenStateKey: broken?.event_key, previousStateKey: previous?.event_key,
+        lower_bound: event.trigger.lower ?? trigger?.lower, upper_bound: event.trigger.upper ?? trigger?.upper,
+        price: event.trigger.midpoint, migration_midpoint: event.trigger.midpoint,
+        broken_reference: { type: event.broken_pivot.classification, midpoint: event.broken_pivot.midpoint },
+        support: entry?.support, lifecycle: entry?.life, exportProof: sealed,
+        currentLifecycle: Boolean(entry && entry.life.opportunity_id === readout.current_opportunity?.opportunity_id),
+      };
+    });
+  }
+
+  function create(detail, history, opportunity, sealedHistory = null, unified = null) {
     const states = history.states || [];
     const byKey = new Map(states.map((state) => [state.event_key, state]));
     const sealedStates = new Map((sealedHistory?.states || []).map((state) => [state.evidence_id, state]));
@@ -91,7 +114,7 @@
     }
 
     const opportunities = opportunity?.opportunity_history || [];
-    const mss = (opportunity?.mss_history || []).map((event) => {
+    const legacyMss = (unified ? [] : opportunity?.mss_history || []).map((event) => {
       const trigger = stateForRef(event.trigger_evidence);
       const triggerVersion = event.trigger_evidence?.version_id;
       const broken = stateForVersion(event.broken_reference?.anchor_version_id);
@@ -106,10 +129,11 @@
         previousStateKey: stateForVersion(event.previous_migration_version_id)?.event_key,
         lower_bound: trigger?.lower, upper_bound: trigger?.upper, price: event.migration_midpoint,
         route: trigger?.route, opportunity_id: lifecycle?.opportunity_id, opportunity_status: lifecycle?.status,
-        verification: "Verified sealed MSS" };
+        verification: "Sealed evidence" };
     });
+    const mss = unified ? unifiedMssRows(unified, states, (ref) => stateForRef(ref) || stateForVersion(ref.version_id)) : legacyMss;
     const representedFormations = new Set(mss.map((event) => event.mss_id));
-    const transitions = opportunities.flatMap((lifecycle) => {
+    const transitions = (unified ? [] : opportunities).flatMap((lifecycle) => {
       const changes = (lifecycle.transitions || []).filter((item) => Object.hasOwn(lifecycleLabels, item.action)
         && (item.action !== "formed" || !representedFormations.has(lifecycle.formation?.mss_id)));
       if (lifecycle.status === "replaced" && lifecycle.closure) changes.push({ ...lifecycle.closure, action: "replaced" });
@@ -162,7 +186,8 @@
       : rows.filter((row) => row.category === mode);
   }
 
-  function render(target, selected, { onCurrent, current, unavailable, historical = false, copySelected, mappingZone } = {}) {
+  function render(target, selected, { onCurrent, current, unavailable, historical = false, copySelected, mappingZone,
+    relatedMss = [], onSelect } = {}) {
     const doc = target.ownerDocument;
     const element = (tag, className, text) => {
       const result = doc.createElement(tag);
@@ -185,7 +210,7 @@
       feedback.setAttribute("role", "status");
       copy.type = "button";
       copy.title = selected?.category === "MSS"
-        ? "Copy this verified MSS and its supporting MRZ sequence"
+        ? "Copy this exact MSS and its supporting MRZ sequence"
         : "Copy this exact zone from the selected evidence scope";
       copy.addEventListener("click", () => globalObject.edgeZoneMapping.copyWithFeedback(copy, feedback, copySelected));
       actions.prepend(copy, feedback);
@@ -206,6 +231,7 @@
     if (isMss) {
       const broken = selected.broken_reference;
       prices = broken ? [[`Broken ${broken.type} price`, broken.midpoint]] : [];
+      if (selected.unified) prices.push(["Triggering migration midpoint", selected.migration_midpoint]);
     } else if (isMrz || isNear) {
       prices = [["Upper bound", selected.upper_bound], ["Midpoint", selected.price], ["Lower bound", selected.lower_bound]];
     } else {
@@ -219,6 +245,7 @@
       list.append(group);
     };
     field(headline, "Occurred at (UTC−4)", exactTime(selected.effective_at));
+    if (isMss && selected.known_at) field(headline, "Seal recorded at (UTC−4)", exactTime(selected.known_at));
     if (!isMss) field(headline, "Route", selected.route);
     if (isStdev) field(headline, "Observation", human(selected.observation_type));
     const location = (selected.ipda_location || selected.structural_location || selected.formation_ipda_location || "").replace(/_core_mrz$/, "");
@@ -235,6 +262,25 @@
       isOpportunity ? selected.category : isMss && selected.opportunity_status ? selected.direction : null);
     const status = human(selected.opportunity_status);
     field(headline, "Opportunity Status", isMss && historical && status ? `${status} at replay boundary` : status);
+    if (selected.unified) {
+      const { support, lifecycle, trigger, broken_pivot: pivot } = selected;
+      field(headline, "Triggering migration", trigger.sequence ? `#${trigger.sequence}` : null);
+      field(headline, "Broken confirmed pivot", [pivot.classification, pivot.sequence && `#${pivot.sequence}`].filter(Boolean).join(" "));
+      field(headline, "Structural break", support ? (support.structurally_intact ? "Intact" : "Invalidated") : "Validity unavailable");
+      field(headline, "Opportunity support", support?.active_lifecycle_eligible ? `Supports current ${selected.direction}`
+        : selected.currentLifecycle ? `Invalidated support for current ${selected.direction}`
+          : lifecycle?.closure?.reason === "opposing_mss" ? "Opportunity replaced" : "No current support from this break");
+      if (support?.invalidation) {
+        const invalidation = support.invalidation;
+        field(headline, "Invalidating migration",
+          [invalidation.sequence && `#${invalidation.sequence}`, invalidation.midpoint, exactTime(invalidation.occurred_at)].filter(Boolean).join(" · "));
+      }
+      if (lifecycle?.closure) field(headline, "Opportunity ended", exactTime(lifecycle.closure.migration.occurred_at));
+      if (selected.currentLifecycle) {
+        field(headline, "Opportunity since", exactTime(lifecycle.commenced_at));
+        field(headline, "Intact supporting MSS", String(lifecycle.intact_support_count));
+      }
+    }
     target.append(headline);
     if (isStdev) target.append(globalObject.edgeStdevView.observationDetails(doc, selected));
     const levels = element("div", "investigation-prices");
@@ -245,6 +291,19 @@
       levels.append(card);
     }
     if (levels.childElementCount) target.append(levels);
+    if (relatedMss.length > 1 && onSelect) {
+      const list = element("div", "investigation-facts");
+      for (const event of relatedMss) {
+        const intact = event.support?.structurally_intact ? "Intact" : "Invalidated";
+        const choice = element("button", "quiet-button",
+          `${label(event)} · ${exactTime(event.effective_at)} · ${intact}`);
+        choice.type = "button";
+        choice.setAttribute("aria-pressed", String(event === selected));
+        choice.addEventListener("click", () => onSelect(event));
+        list.append(choice);
+      }
+      target.append(list);
+    }
     if (isMss) return;
     const facts = element("dl", "investigation-facts");
     field(facts, "Transition reason", human(selected.reason));
@@ -264,7 +323,7 @@
     }
   }
 
-  const api = { create, resolve, filtered, label, render };
+  const api = { create, unifiedMssRows, resolve, filtered, label, render };
   globalObject.edgeSymbolInvestigation = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window === "undefined" ? globalThis : window);

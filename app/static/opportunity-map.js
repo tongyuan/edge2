@@ -198,6 +198,7 @@
     (detail.observations || []).forEach((item) => times.push(parseTime(item.effective_at)));
     (detail.near_miss_events || []).forEach((item) => times.push(parseTime(item.effective_at || item.known_at)));
     (detail.mrz_lifecycles || []).forEach((item) => times.push(parseTime(mrzSpan(detail, item)[0])));
+    (detail.investigation?.mss || detail.mss || []).forEach((item) => times.push(parseTime(item.effective_at)));
     const finite = times.filter(Number.isFinite);
     const replayCutoff = parseTime(chartEnd(detail));
     const latest = Number.isFinite(replayCutoff) ? replayCutoff : finite.length ? Math.max(...finite) : checkpointOf(detail) ? 0 : Date.now();
@@ -313,7 +314,7 @@
     const matchingStdev = new Set(options.stdev?.enabled
       ? visibleStdev.filter((item) => stdev.matches(item, options.stdev)) : []);
     const stdevMarkers = visibleStdev.filter((item) => matchingStdev.has(item) || eventIdentity(item) === selectedEventId);
-    items.markers = (detail.investigation?.mss || []).filter((item) => item.stateKey
+    items.markers = (detail.investigation?.mss || detail.mss || []).filter((item) => item.price != null && Number.isFinite(Number(item.price))
       && parseTime(item.effective_at) >= times.minimum && parseTime(item.effective_at) <= times.maximum);
     const prices = priceBounds(items);
     const selected = (item) => eventIdentity(item) === selectedEventId || eventIdentity(item) === options.selectedState;
@@ -518,7 +519,7 @@
     [
       ["btd", "BTD observation"], ["str", "STR observation"],
       ["mrz", "MRZ zone"], ["near", "Near Miss candidate"],
-      ...(options.investigation ? [["mss", "Verified MSS"]] : []),
+      ...(options.investigation || options.docked ? [["mss", "MSS"]] : []),
       ...(options.stdev ? [["stdev-btd", "BTD STDEV"], ["stdev-str", "STR STDEV"]] : []),
     ].forEach(([tone, label]) => {
       const item = node("span", tone);
@@ -577,6 +578,7 @@
       [detail.observations || [], "Route observation"],
       [detail.near_miss_events || [], "Near Miss"],
       [detail.mrz_lifecycles || [], "MRZ"],
+      [detail.mss || [], "MSS"],
       [globalObject.edgeStdevView?.eventRows(detail) || [], "STDEV"],
       [structuralRows.map((item) => ({
         ...item,
@@ -692,7 +694,7 @@
     const mapTools = node("div", "opportunity-map-tools");
     const ranges = node("div", "opportunity-range-controls");
     let redraw = () => {};
-    const legend = renderLegend({ investigation: Boolean(detail.investigation), stdev: Boolean(detail.stdev) });
+    const legend = renderLegend({ investigation: Boolean(detail.investigation), docked: options.docked, stdev: Boolean(detail.stdev) });
     if (detail.stdev && globalObject.edgeStdevView) {
       const settings = componentState.stdev ||= { enabled: false, timeframe: "any", depth: 1, ...options.initialStdev };
       const popup = node("details", "opportunity-stdev-settings");
@@ -762,6 +764,16 @@
     });
     chartControls.append(zoomOut, zoomIn, reset);
     let dockEvidence;
+    const workspaceMss = (item) => {
+      const origin = ui.relativePath(options.returnUrl);
+      const context = { symbol: detail.symbol, tab: "map", event: eventIdentity(item), event_kind: item.event_type,
+        checkpoint: checkpointOf(detail), as_known_at: !checkpointOf(detail) && !item.unified ? detail.as_known_at : null,
+        development: null, evidence_id: null, version_id: null };
+      return ui.updatePath(origin?.startsWith("/mrz/symbols?") ? origin : "/mrz/symbols", {
+        ...context, ...(!origin?.startsWith("/mrz/symbols?") && { return: origin }),
+      });
+    };
+    let dockSelection = null;
     if (options.docked) {
       dockEvidence = renderCanonicalEvidenceLink(detail, { ...options, label: "Open Canonical Evidence" });
       dockEvidence.addEventListener("click", (event) => {
@@ -773,7 +785,8 @@
       if (globalObject.edgeDocking?.createDockButton) {
         const undock = globalObject.edgeDocking.createDockButton("Undock Opportunity Map");
         undock.addEventListener("click", () => {
-          globalObject.edgeDocking.openInMain(replayUrl(options.returnUrl || "/mrz/watchlists", detail));
+          globalObject.edgeDocking.openInMain(dockSelection?.category === "MSS" ? workspaceMss(dockSelection)
+            : replayUrl(options.returnUrl || "/mrz/watchlists", detail));
           globalObject.close?.();
         });
         chartControls.append(undock);
@@ -787,7 +800,8 @@
           rangeDays: componentState.rangeDays,
           viewStart: componentState.viewport?.minimum,
           viewEnd: componentState.viewport?.maximum,
-          selectedEventId: componentState.selected?.stateKey || componentState.selectedEventId,
+          selectedEventId: componentState.selected?.category === "MSS" ? componentState.selectedEventId
+            : componentState.selected?.stateKey || componentState.selectedEventId,
           stdev: componentState.stdev,
           returnUrl: replayUrl(`${globalObject.location.pathname}${globalObject.location.search}${globalObject.location.hash}`, detail),
         });
@@ -822,10 +836,16 @@
       mapPanel.append(details);
     }
     const renderSelected = (item) => {
+      dockSelection = item;
       if (ui && !item && missingFocus) details.replaceChildren(ui.status("unavailable", "The requested event is unavailable in this evidence scope."));
-      else renderEventDetails(details, item);
+      else if (item?.category === "MSS" && globalObject.edgeSymbolInvestigation) {
+        globalObject.edgeSymbolInvestigation.render(details, item);
+      } else renderEventDetails(details, item);
       const linkOptions = { ...options, selectedEvidence: item, label: "Open Canonical Evidence" };
-      if (dockEvidence) dockEvidence.href = canonicalEvidenceHref(detail, linkOptions);
+      if (dockEvidence) {
+        dockEvidence.href = item?.category === "MSS" ? workspaceMss(item) : canonicalEvidenceHref(detail, linkOptions);
+        dockEvidence.textContent = item?.category === "MSS" ? "Open in Symbol Workspace" : "Open Canonical Evidence";
+      }
       else if (item && ui) details.append(renderCanonicalEvidenceLink(detail, linkOptions));
     };
     if (!detail.investigation) renderSelected(previouslySelected);
@@ -1523,19 +1543,14 @@
     const shared = globalObject.edgeSymbolInvestigation;
     const { unified, investigation, signal } = options;
     const currentCursor = "current";
-    let requestId = 0;
-    let replayController;
     let frame;
     let map;
-    let playTimer;
     const state = {
-      cursors: [], cursorIndex: 0, rangeDays: options.initialRangeDays ?? 90,
-      playing: false, timelineMode: "key", timelineExpanded: false, timelineCollapsed: false,
+      rangeDays: options.initialRangeDays ?? 90,
+      timelineMode: "key", timelineExpanded: false, timelineCollapsed: false,
       viewport: null, selected: null, pointers: new Map(), maximized: false,
     };
     const filterNames = [["all", "All Events"], ["key", "Key Events"], ...["NM", "ACT", "MRZ", "STDEV", "MSS", "HH", "HL", "LH", "LL"].map((key) => [key, key === "MRZ" ? "MIG" : key])];
-    const replayStatus = node("p", "investigation-limitation");
-    replayStatus.setAttribute("role", "status");
 
     function renderTimelineSection(focusSelected = false) {
       const section = node("section", "opportunity-event-timeline panel");
@@ -1604,6 +1619,9 @@
         current: frame.model.current, historical: frame.scope !== currentCursor,
         onCurrent: () => updateSelection(frame.model.current, { explicit: true }),
         copySelected: mapping?.copy, mappingZone: mapping?.zone,
+        relatedMss: event?.lifecycle && frame.currentMss?.current_opportunity?.opportunity_id === event.lifecycle.opportunity_id
+          ? frame.model.mss.filter((row) => row.lifecycle?.opportunity_id === event.lifecycle.opportunity_id) : [],
+        onSelect: state.selectInvestigation,
         unavailable: unavailable || (event && ((event.category === "MSS" && (!event.stateKey || !event.brokenStateKey || !event.previousStateKey))
           || (event.stateKey && !frame.model.mrz.find((row) => row.stateKey === event.stateKey)?.zoneAvailable))
           ? "Some related chart evidence is unavailable in this scope." : null),
@@ -1617,100 +1635,21 @@
       if (event) updateSelection(event, { explicit: true });
     };
 
-    function replayCaption(cursor) {
-      if (cursor === currentCursor) return "Current evidence";
-      if (cursor?.includes(":") && !cursor.includes("T")) return `Checkpoint #${cursor.split(":").at(-1)}`;
-      return exactTime(cursor);
-    }
-
-    function renderReplay() {
-      const panel = node("section", "opportunity-replay panel investigation-replay");
-      const header = node("header", "opportunity-panel-heading");
-      header.append(node("strong", "", "Historical Replay"));
-      const controls = node("div", "opportunity-replay-controls");
-      const move = (label, action, disabled = false) => {
-        const button = node("button", "quiet-button", label);
-        button.type = "button"; button.disabled = disabled; button.addEventListener("click", action);
-        return button;
-      };
-      const previous = move("Previous", () => activate(state.cursorIndex - 1), state.cursorIndex <= 0);
-      const next = move("Next", () => activate(state.cursorIndex + 1), state.cursorIndex >= state.cursors.length - 1);
-      const play = move(state.playing ? "Pause" : "Play", () => {
-        state.playing = !state.playing;
-        globalObject.clearTimeout(playTimer);
-        if (state.playing) activate(state.cursorIndex >= state.cursors.length - 1 ? 0 : state.cursorIndex + 1, true);
-        else renderReplay();
-      }, state.cursors.length < 2);
-      controls.append(previous, play, next); header.append(controls);
-      const row = node("div", "opportunity-replay-slider-row");
-      const slider = node("input", "opportunity-replay-slider");
-      slider.type = "range"; slider.min = 0; slider.max = Math.max(0, state.cursors.length - 1); slider.value = state.cursorIndex; slider.step = 1;
-      slider.setAttribute("aria-label", "Shared historical replay");
-      slider.setAttribute("aria-valuetext", replayCaption(state.cursors[state.cursorIndex]));
-      slider.disabled = state.cursors.length < 2;
-      const caption = node("output", "opportunity-replay-selected", replayCaption(state.cursors[state.cursorIndex]));
-      slider.addEventListener("input", () => {
-        const value = replayCaption(state.cursors[Number(slider.value)]);
-        caption.textContent = value; slider.setAttribute("aria-valuetext", value);
-      });
-      slider.addEventListener("change", () => activate(Number(slider.value)));
-      row.append(slider, caption, move("Latest", () => activate(state.cursors.length - 1)));
-      panel.append(header, row, replayStatus);
-      unified.replay.replaceChildren(panel);
-    }
-
-    async function activate(index, playing = false) {
-      const cursor = state.cursors[index] || currentCursor;
-      const id = ++requestId;
-      globalObject.clearTimeout(playTimer);
-      state.playing = playing;
-      replayController?.abort();
-      replayController = new AbortController();
-      replayStatus.textContent = `Loading ${replayCaption(cursor)}…`;
-      try {
-        const nextFrame = await investigation.load(cursor, replayController.signal);
-        if (signal?.aborted || id !== requestId) return;
-        if (nextFrame.cursors) state.cursors = nextFrame.cursors;
-        state.cursorIndex = state.cursors.indexOf(nextFrame.scope);
-        if (state.cursorIndex < 0) state.cursorIndex = state.cursors.length - 1;
-        const previous = frame;
-        const choice = previous && !(nextFrame.scope === currentCursor && previous.scope !== currentCursor) && state.selected;
-        frame = nextFrame;
-        const requested = nextFrame.requested;
-        const matching = choice && (choice.version_id ? frame.model.rows.find((row) => row.version_id === choice.version_id
-          && row.canonical_event_id === choice.canonical_event_id) : frame.model.rows.find((row) => row.canonical_event_id === choice.canonical_event_id));
-        const selected = requested ? shared.resolve(frame.model, requested)
-          : matching || frame.model.current || frame.model.rows.find((row) => row.category !== "MSS") || null;
-        frame.detail.investigation = { ...frame.model, scope: frame.scope };
-        const viewport = state.viewport;
-        state.viewport = createOpportunityViewport(frame.detail, state.rangeDays, viewport);
-        state.selected = selected;
-        state.selectedEventId = selected?.canonical_event_id || null;
-        investigation.render(frame, state.selectInvestigation);
-        target.replaceChildren();
-        map = renderMapComponent(target, frame.detail, state, options);
-        updateSelection(selected, {
-          explicit: Boolean(requested),
-          unavailable: requested && !selected ? "The requested event or exact version is unavailable at this boundary."
-            : choice && !matching ? "The previous selection is unavailable at this boundary. Showing the evidence in scope." : null,
-        });
-        replayStatus.textContent = frame.caption;
-        state.playing = playing && state.playing && state.cursorIndex < state.cursors.length - 1;
-        renderReplay();
-        if (state.playing) playTimer = globalObject.setTimeout(() => activate(state.cursorIndex + 1, true), 900);
-      } catch (error) {
-        if (signal?.aborted || id !== requestId || error.name === "AbortError") return;
-        state.playing = false;
-        if (!frame) throw error;
-        replayStatus.textContent = `${error.message} The last loaded evidence scope is still shown.`;
-        renderReplay();
-      }
-    }
-    signal?.addEventListener("abort", () => {
-      replayController?.abort(); globalObject.clearTimeout(playTimer); state.resizeObserver?.disconnect();
-    }, { once: true });
-    state.cursors = [investigation.initialCursor || currentCursor];
-    await activate(0);
+    frame = await investigation.load(signal);
+    if (signal?.aborted) return;
+    const requested = frame.requested;
+    const selected = requested ? shared.resolve(frame.model, requested)
+      : frame.model.current || frame.model.rows.find((row) => row.category !== "MSS") || null;
+    frame.detail.investigation = { ...frame.model, scope: frame.scope };
+    state.viewport = createOpportunityViewport(frame.detail, state.rangeDays);
+    state.selected = selected;
+    state.selectedEventId = selected?.canonical_event_id || null;
+    investigation.render(frame, state.selectInvestigation);
+    target.replaceChildren();
+    map = renderMapComponent(target, frame.detail, state, options);
+    updateSelection(selected, { explicit: Boolean(requested),
+      unavailable: requested && !selected ? "The requested event or exact version is unavailable at this boundary." : null });
+    signal?.addEventListener("abort", () => state.resizeObserver?.disconnect(), { once: true });
   }
 
   async function renderSymbol(target, symbol, options = {}) {
@@ -1756,11 +1695,25 @@
       const detail = await response.json();
       detail.structural_intelligence = await intelligenceResponse.json();
       if (cursor || checkpointListing) detail.near_miss_events = [];
-      else if (globalObject.edgeZoneMapping) {
-        const cutoff = new URLSearchParams({ as_known_at: detail.as_known_at });
-        const response = await globalObject.fetch(`/api/symbols/${encodeURIComponent(symbol)}/history?${cutoff}`, fetchOptions);
-        const history = response.ok ? await response.json() : null;
-        detail.near_miss_events = globalObject.edgeZoneMapping.nearMissEvidence(detail, history).rows;
+      if ((!cursor && !checkpointListing) || options.docked) {
+        const cutoff = checkpointListing ? suffix : `?${new URLSearchParams({ as_known_at: detail.as_known_at })}`;
+        const encoded = encodeURIComponent(symbol);
+        const [historyResponse, mssResponse] = await Promise.all([
+          globalObject.fetch(`/api/symbols/${encoded}/history${cutoff}`, fetchOptions),
+          options.docked && !initialTime && (!cursor || checkpointListing) ? globalObject.fetch(checkpointListing
+            ? `/api/symbols/${encoded}/opportunity-evidence${suffix}` : `/api/mss-intelligence/${encoded}`, fetchOptions) : null,
+        ]);
+        const history = historyResponse.ok ? await historyResponse.json() : null;
+        if (!cursor && !checkpointListing && globalObject.edgeZoneMapping) {
+          detail.near_miss_events = globalObject.edgeZoneMapping.nearMissEvidence(detail, history).rows;
+        }
+        if (mssResponse?.ok && history && globalObject.edgeSymbolInvestigation) {
+          const readout = await mssResponse.json();
+          const helper = globalObject.edgeSymbolInvestigation;
+          detail.mss = checkpointListing && readout.checkpoint === checkpointOf(detail)
+            ? helper.create(detail, history, readout).mss
+            : !checkpointListing && readout.symbol === symbol ? helper.unifiedMssRows(readout, history.states || []) : [];
+        }
       }
       if (request !== requestSequence || options.signal?.aborted) return detail;
       if (checkpointListing) {

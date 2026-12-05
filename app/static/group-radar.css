@@ -46,6 +46,12 @@
 .radar3-coverage { display: block; color: var(--radar-muted); margin-top: 6px; font-size: .69rem; line-height: 1.35; }
 .radar3-evidence-stack { display: grid; gap: 4px; overflow-wrap: anywhere; }
 .radar3-evidence-stack > span { color: var(--radar-muted); }
+.radar3-opportunity-support + .radar3-opportunity-support { margin-top: 14px; }
+.radar3-opportunity-support .radar3-table-wrap { overflow-wrap: normal; }
+.radar3-drawer-body .radar3-opportunity-support .radar3-table-wrap :is(th, td) { padding-inline: 5px; }
+.radar3-opportunity-support .radar3-table-wrap td:nth-child(4),
+.radar3-opportunity-support .radar3-table-wrap td:last-child { white-space: nowrap; }
+.radar3-support-time { display: inline-grid; white-space: nowrap; }
 .radar3-opportunity-control[aria-pressed=true], .radar3-opportunity-control[aria-expanded=true], .radar3-breadth-pill[aria-expanded=true], .radar3-tracker[aria-expanded=true] { border-color: currentColor; box-shadow: inset 0 0 0 1px currentColor; }
 .radar3-muted { color: var(--radar-muted); font-size: .72rem; }
 .radar3-active :is(button, a, select, [tabindex="0"]):focus-visible { outline: 2px solid #7bfce2; outline-offset: 2px; }

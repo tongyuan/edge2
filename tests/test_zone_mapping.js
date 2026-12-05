@@ -239,3 +239,75 @@ test("oversized full snapshots retain every drawable zone", () => {
   assert.equal(serialized.count, 401);
   assert.equal(records(serialized).length, 401);
 });
+
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const sample = (name) => readFileSync(join(__dirname, "../docs/interface/examples/edgezm-v3", `${name}.txt`), "utf8").trimEnd();
+
+test("v3 exact MSS selections share stable FULL identities and deduplicate canonical states", () => {
+  const full = mapping.validateUnified(sample("full-BTCUSDT"), "BTCUSDT").records;
+  assert.equal(full.U.size, 4);
+  assert.equal(full.M.size, 0);
+  assert.equal(full.E.size, 0);
+  assert.ok([...full.Q.values()].reduce((total, q) => total + Number(q[2]), 0) > full.C.size);
+  for (const number of [6, 15, 16, 19]) {
+    const selected = mapping.validateUnified(sample(`selected-BTCUSDT-${number}`), "BTCUSDT").records;
+    const [key] = selected.U.keys();
+    assert.equal(selected.U.size, 1);
+    assert.deepEqual(selected.U.get(key), full.U.get(key));
+    assert.deepEqual(selected.Q.get(key), full.Q.get(key));
+    const event = selected.U.get(key);
+    if (number === 19) {
+      assert.equal(event[3], "2026-10-22T09:31:00-04:00");
+      assert.equal(selected.C.get(event[4])[6], "81691.24");
+      assert.equal(selected.C.get(event[6])[6], "81702.915");
+    }
+  }
+});
+
+test("v3 separates the unified MSS from its exact immutable v2 proof", () => {
+  for (const [symbol, direction] of [["PIVOTGATE", "bullish"], ["OTHER", "bearish"]]) {
+    const full = mapping.validateUnified(sample(`full-${symbol}`), symbol).records;
+    const selected = mapping.validateUnified(sample(`selected-${symbol}-7`), symbol).records;
+    const [event] = selected.U.values();
+    const [seal] = selected.E.values();
+    const [proof] = selected.M.values();
+    assert.equal(event[2], direction);
+    assert.equal(event[10], "sealed_proof");
+    assert.equal(seal[1], event[1]);
+    assert.equal(seal[2], proof[1]);
+    assert.equal(proof[19], "verified");
+    assert.deepEqual(full.U.get(event[1]), event);
+    assert.deepEqual(full.Q.get(event[1]), selected.Q.get(event[1]));
+    const legacyProof = sample(`legacy-selected-${symbol}`).split("\n").find((line) => line.startsWith("M|"));
+    assert.ok(sample(`selected-${symbol}-7`).split("\n").includes(legacyProof));
+  }
+});
+
+test("v3 rejects malformed sequence, escapes, schema, symbol mismatch and oversized inputs", () => {
+  const exact = sample("selected-XAUUSD-21");
+  const ordered = exact.split("\n").find((line) => line.startsWith("Q|")).split("|");
+  const malformed = [
+    [exact.replace("EDGEZM|3|", "EDGEZM|4|"), /unsupported schema/],
+    [exact.replace("%7C", "%ZZ"), /malformed escape/],
+    [exact.replace(ordered.join("|"), [...ordered.slice(0,3), ...ordered.slice(3).reverse()].join("|")), /sequence/],
+    [exact + "\n" + ordered.join("|"), /duplicate record/],
+    [exact + "x".repeat(40961), /exceeds 40,960 characters/],
+  ];
+  for (const [input, message] of malformed) assert.throws(() => mapping.validateUnified(input, "XAUUSD"), message);
+  assert.throws(() => mapping.validateUnified(exact, "ETHUSDT"), /instrument mismatch/);
+});
+
+test("unresolved candidates are excluded and a selected ID never falls back to another MSS", async () => {
+  const evidence = scope([row("state")]);
+  const candidate = { mss_id: "unresolved", symbol: "QAUP" };
+  const readout = { symbol: "QAUP", canonical_instrument_id: instrument.id, mss_history: [],
+    unresolved: [candidate], coverage: { status: "reconciliation_required" } };
+  assert.equal((await mapping.loadUnifiedFull("QAUP", async () => readout, evidence)).mssCount, 0);
+  await assert.rejects(mapping.loadUnifiedSelected("QAUP", { canonical_event_id: "mss:unresolved" },
+    async () => readout, evidence), /exact selected MSS is unavailable/);
+  await assert.rejects(mapping.loadUnifiedFull("QAUP", async () => ({
+    ...readout, mss_history: [candidate, candidate],
+  }), evidence), /duplicate identities/);
+  await assert.rejects(mapping.loadUnifiedFull("QAUP", async () => ({ ...readout, symbol: "OTHER" }), evidence), /instrument/);
+});

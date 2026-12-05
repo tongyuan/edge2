@@ -703,6 +703,27 @@ class NotificationRepository:
                   SELECT 1 FROM cat_historical_recovery_audit recovery
                   WHERE e.symbol = 'CAT' AND e.event_key = ANY(recovery.excluded_mrz_event_keys)
               )
+              AND NOT EXISTS (
+                  SELECT 1
+                  -- Check both a newly assigned native alias and a corrected
+                  -- version. Captures already exist before the publisher seals them.
+                  FROM cel_source_alias alias
+                  JOIN cel_revision revision USING (epoch_id, instrument_id)
+                  JOIN cel_capture capture USING (epoch_id, capture_id)
+                  WHERE alias.native_key = e.event_key
+                    AND (capture.origin = 'reconcile'
+                         OR (capture.origin = 'late'
+                             AND left(capture.operation_key, 12) <> 'observation:'))
+                    AND (
+                        revision.revision_no = alias.revision_no
+                        OR EXISTS (
+                            SELECT 1 FROM cel_version version
+                            WHERE version.evidence_id = alias.evidence_id
+                              AND version.epoch_id = revision.epoch_id
+                              AND version.revision_no = revision.revision_no
+                        )
+                    )
+              )
               AND (
                   e.event_type = 'MRZ_ACTIVATED'
                   OR o.received_at >= c.enabled_at

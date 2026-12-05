@@ -35,6 +35,15 @@ test("legacy links use the requested boundary and reject out-of-scope return tar
   assert.equal(ui.backNavigation("/mrz/watchlists?inbox=open").label, "← Back to Inbox");
 });
 
+test("ordinary symbol navigation opens the current scope from a historical page", () => {
+  const params = new URL(ui.symbolPath("AMD", { group: 8, window: "5D" }), location.origin).searchParams;
+  assert.equal(params.get("symbol"), "AMD");
+  assert.equal(params.get("window"), "5D");
+  assert.equal(params.has("checkpoint"), false);
+  assert.equal(params.has("as_known_at"), false);
+  assert.equal(params.get("return"), ui.currentPath());
+});
+
 test("verification status comes from the reader and distinguishes unavailable evidence", () => {
   const snapshot = { verified_checkpoint: "cel:123:7", publication_no: 7 };
   assert.equal(ui.verification(null, true), "Legacy reconstruction · availability unverified");
