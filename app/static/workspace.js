@@ -848,8 +848,17 @@
         () => !request.signal.aborted);
 
       const range = context.get("map_range");
+      const minimum = Number(context.get("map_view_start"));
+      const maximum = Number(context.get("map_view_end"));
+      const timeframe = context.get("map_stdev_timeframe");
+      const depth = Number(context.get("map_stdev_depth"));
       await map.renderInvestigation(target, {
         unified, mappingActions: mappingActions.element, signal: request.signal, groupId: originatingSymbolGroup(context)?.id, window: context.get("window"),
+        restoreMigrationViewport: context.has("migration_start") && Number(context.get("migration_size")) > 0,
+        initialViewport: minimum > 0 && maximum > minimum ? { minimum, maximum } : null,
+        initialStdev: { enabled: context.get("map_stdev") === "1",
+          timeframe: ["any", "D", "W", "both"].includes(timeframe) ? timeframe : "any",
+          depth: [1, 2, 3, 4].includes(depth) ? depth : 1 },
         initialRangeDays: range === null ? (context.has("event") ? 0 : 90) : Number(range),
         onRangeChange: (days) => ui.visit(ui.updatePath(ui.currentPath(), { map_range: days }), { replace: true }),
         investigation: {
@@ -1327,7 +1336,7 @@
   configureSymbolMapSplit();
   $("#symbolSelect")?.addEventListener("change", (event) => {
     const symbol = event.target.value;
-    const changes = Object.fromEntries([...ui.identityKeys, "checkpoint", "as_known_at", "development", "breadth_category", "focus", "migration_event", "migration_start", "migration_size"].map((key) => [key, null]));
+    const changes = Object.fromEntries([...ui.identityKeys, "checkpoint", "as_known_at", "development", "breadth_category", "focus", "migration_event", "migration_start", "migration_size", "migration_price_zoom", "map_view_start", "map_view_end"].map((key) => [key, null]));
     ui.visit(ui.updatePath(ui.currentPath(), { ...changes, symbol }));
     loadSymbolDetail(symbol).catch(showError);
   });

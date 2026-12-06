@@ -540,6 +540,16 @@
       node("strong", "", `${item.symbol ? `${item.symbol} · ` : ""}${item.source_tracker} · ${item.event_type}`),
       node("span", "", item.canonical_event_id),
     );
+    if (options.copySelected) {
+      const actions = node("div", "symbol-selected-actions");
+      const copy = node("button", "quiet-button", "Copy Selected");
+      const feedback = node("small", "symbol-copy-feedback");
+      copy.type = "button";
+      feedback.setAttribute("role", "status");
+      copy.addEventListener("click", () => globalObject.edgeZoneMapping.copyWithFeedback(copy, feedback, options.copySelected));
+      actions.append(copy, feedback);
+      heading.append(actions);
+    }
     if (options.onClose) {
       const close = node("button", "quiet-button", "Close");
       close.type = "button";
@@ -763,31 +773,22 @@
       globalObject.requestAnimationFrame(redraw);
     });
     chartControls.append(zoomOut, zoomIn, reset);
-    let dockEvidence;
-    const workspaceMss = (item) => {
-      const origin = ui.relativePath(options.returnUrl);
-      const context = { symbol: detail.symbol, tab: "map", event: eventIdentity(item), event_kind: item.event_type,
-        checkpoint: checkpointOf(detail), as_known_at: !checkpointOf(detail) && !item.unified ? detail.as_known_at : null,
-        development: null, evidence_id: null, version_id: null };
-      return ui.updatePath(origin?.startsWith("/mrz/symbols?") ? origin : "/mrz/symbols", {
-        ...context, ...(!origin?.startsWith("/mrz/symbols?") && { return: origin }),
-      });
-    };
     let dockSelection = null;
     if (options.docked) {
-      dockEvidence = renderCanonicalEvidenceLink(detail, { ...options, label: "Open Canonical Evidence" });
-      dockEvidence.addEventListener("click", (event) => {
-        if (!globalObject.edgeDocking?.openInMain) return;
-        event.preventDefault();
-        globalObject.edgeDocking.openInMain(dockEvidence.getAttribute("href"));
-      });
-      mapTools.append(dockEvidence);
       if (globalObject.edgeDocking?.createDockButton) {
         const undock = globalObject.edgeDocking.createDockButton("Undock Opportunity Map");
         undock.addEventListener("click", () => {
-          globalObject.edgeDocking.openInMain(dockSelection?.category === "MSS" ? workspaceMss(dockSelection)
-            : replayUrl(options.returnUrl || "/mrz/watchlists", detail));
-          globalObject.close?.();
+          const selection = dockSelection ? {
+            event: dockSelection.stateKey && dockSelection.category !== "MSS" ? dockSelection.stateKey : eventIdentity(dockSelection),
+            event_kind: dockSelection.event_type, evidence_id: null, version_id: null, development: null,
+          } : {};
+          globalObject.edgeDocking.undock(detail.symbol, options.returnUrl, {
+            ...selection, map_range: componentState.rangeDays,
+            map_view_start: mapPanel.dataset.viewStart, map_view_end: mapPanel.dataset.viewEnd,
+            map_stdev: mapPanel.dataset.stdev, map_stdev_timeframe: mapPanel.dataset.stdevTimeframe,
+            map_stdev_depth: mapPanel.dataset.stdevDepth,
+            checkpoint: checkpointOf(detail), as_known_at: new URLSearchParams(globalObject.location.search).get("as_known_at"),
+          });
         });
         chartControls.append(undock);
       }
@@ -803,7 +804,7 @@
           selectedEventId: componentState.selected?.category === "MSS" ? componentState.selectedEventId
             : componentState.selected?.stateKey || componentState.selectedEventId,
           stdev: componentState.stdev,
-          returnUrl: replayUrl(`${globalObject.location.pathname}${globalObject.location.search}${globalObject.location.hash}`, detail),
+          returnUrl: replayUrl(globalObject.edgeDocking.captureWorkspace(detail.symbol), detail),
         });
         if (!opened) globalObject.alert?.("The dock window was blocked. Allow pop-ups for EDGE and try again.");
       });
@@ -826,8 +827,6 @@
       collapsible.addEventListener("toggle", () => {
         componentState.detailsCollapsed = !collapsible.open;
         options.onDetailsChange?.(componentState.detailsCollapsed);
-        componentState.resizeObserver?.disconnect();
-        globalObject.requestAnimationFrame(() => componentState.resizeObserver?.observe(scroll));
       });
       mapPanel.append(collapsible);
     } else if (options.unified && !detail.investigation) {
@@ -837,16 +836,33 @@
     }
     const renderSelected = (item) => {
       dockSelection = item;
+      const zones = globalObject.edgeZoneMapping;
+      const scope = componentState.dockMappingScope;
+      const state = scope?.history?.states?.find((row) => row.event_key === item?.canonical_event_id);
+      const zoneEvent = state ? {
+        ...item, category: state.event_type === "MRZ_ACTIVATED" ? "ACT" : "MRZ",
+        effective_at: state.observed_at, price: state.midpoint, lower_bound: state.lower, upper_bound: state.upper,
+      } : item;
+      const zone = scope && item?.category !== "MSS" ? zones.selectedZone(scope, zoneEvent) : null;
+      let copySelected;
+      if (scope && item?.category === "MSS") {
+        const get = async (url) => {
+          const response = await globalObject.fetch(url, { cache: "no-store", signal: options.signal });
+          if (!response.ok) throw new Error("The selected evidence is unavailable.");
+          return response.json();
+        };
+        if (item.unified) copySelected = () => zones.loadUnifiedSelected(detail.symbol, item, get, scope);
+        else if (item.checkpoint) copySelected = () => zones.loadSelectedMss(detail.symbol, item, get, scope);
+      } else if (zone) {
+        copySelected = () => zones.serialize(scope, { record: zone, event: zoneEvent });
+      }
       if (ui && !item && missingFocus) details.replaceChildren(ui.status("unavailable", "The requested event is unavailable in this evidence scope."));
       else if (item?.category === "MSS" && globalObject.edgeSymbolInvestigation) {
-        globalObject.edgeSymbolInvestigation.render(details, item);
-      } else renderEventDetails(details, item);
-      const linkOptions = { ...options, selectedEvidence: item, label: "Open Canonical Evidence" };
-      if (dockEvidence) {
-        dockEvidence.href = item?.category === "MSS" ? workspaceMss(item) : canonicalEvidenceHref(detail, linkOptions);
-        dockEvidence.textContent = item?.category === "MSS" ? "Open in Symbol Workspace" : "Open Canonical Evidence";
+        globalObject.edgeSymbolInvestigation.render(details, item, { copySelected });
+      } else {
+        renderEventDetails(details, item, { copySelected });
       }
-      else if (item && ui) details.append(renderCanonicalEvidenceLink(detail, linkOptions));
+      if (!options.docked && item && ui) details.append(renderCanonicalEvidenceLink(detail, { ...options, selectedEvidence: item, label: "Open Canonical Evidence" }));
     };
     if (!detail.investigation) renderSelected(previouslySelected);
     target.append(mapPanel);
@@ -870,19 +886,21 @@
     mapPanel.append(viewportStatus);
     redraw = () => {
       const minimumWidth = options.unified || options.docked ? 280 : 680;
-      const available = Math.max(minimumWidth, Math.floor(scroll.clientWidth - (options.docked ? 16 : 20)));
+      const available = options.docked ? scroll.clientWidth : Math.max(minimumWidth, scroll.clientWidth - 20);
       canvas.width = available;
-      canvas.height = componentState.maximized
-        ? Math.max(350, globalObject.innerHeight - 190)
-        : options.docked
-        ? Math.max(260, globalObject.innerHeight - (componentState.detailsCollapsed ? 178 : 300))
+      canvas.height = options.docked ? scroll.clientHeight
+        : componentState.maximized ? Math.max(350, globalObject.innerHeight - 190)
         : options.unified ? 272 : 350;
       canvas.style.width = `${canvas.width}px`;
       canvas.style.height = `${canvas.height}px`;
       const bounds = chartViewportBounds(detail, componentState);
+      mapPanel.dataset.rangeDays = String(componentState.rangeDays);
       mapPanel.dataset.viewStart = String(Math.round(bounds.minimum));
       mapPanel.dataset.viewEnd = String(Math.round(bounds.maximum));
       mapPanel.dataset.viewSpanDays = ((bounds.maximum - bounds.minimum) / chartViewport.DAY_MS).toFixed(3);
+      mapPanel.dataset.stdev = componentState.stdev?.enabled ? "1" : "0";
+      mapPanel.dataset.stdevTimeframe = componentState.stdev?.timeframe || "any";
+      mapPanel.dataset.stdevDepth = String(componentState.stdev?.depth || 1);
       viewportStatus.textContent = `Visible chart domain ${shortTime(bounds.minimum)} to ${shortTime(bounds.maximum)}`;
       drawChart(canvas, detail, componentState.rangeDays, componentState.selectedEventId, selectEvidence, {
         timeBounds: bounds, selectedState: componentState.selected?.stateKey, stdev: componentState.stdev,
@@ -1603,7 +1621,7 @@
       } else unified.timeline.replaceChildren(section);
     }
 
-    function updateSelection(event, { explicit = false, unavailable = null } = {}) {
+    function updateSelection(event, { explicit = false, unavailable = null, restoreViewport = false, restoreMigrationViewport = false } = {}) {
       state.selected = event;
       state.selectedEventId = event?.canonical_event_id || null;
       if (explicit && event) {
@@ -1626,8 +1644,8 @@
           || (event.stateKey && !frame.model.mrz.find((row) => row.stateKey === event.stateKey)?.zoneAvailable))
           ? "Some related chart evidence is unavailable in this scope." : null),
       });
-      investigation.select(frame, event, explicit);
-      if (explicit || event?.stateKey) map?.revealSelection(); else map?.redraw();
+      investigation.select(frame, event, explicit && !restoreMigrationViewport);
+      if (!restoreViewport && (explicit || event?.stateKey)) map?.revealSelection(); else map?.redraw();
       renderTimelineSection(explicit);
     }
     state.selectInvestigation = (candidate) => {
@@ -1641,13 +1659,14 @@
     const selected = requested ? shared.resolve(frame.model, requested)
       : frame.model.current || frame.model.rows.find((row) => row.category !== "MSS") || null;
     frame.detail.investigation = { ...frame.model, scope: frame.scope };
-    state.viewport = createOpportunityViewport(frame.detail, state.rangeDays);
+    state.viewport = createOpportunityViewport(frame.detail, state.rangeDays, options.initialViewport);
     state.selected = selected;
     state.selectedEventId = selected?.canonical_event_id || null;
     investigation.render(frame, state.selectInvestigation);
     target.replaceChildren();
     map = renderMapComponent(target, frame.detail, state, options);
-    updateSelection(selected, { explicit: Boolean(requested),
+    updateSelection(selected, { explicit: Boolean(requested), restoreViewport: Boolean(options.initialViewport),
+      restoreMigrationViewport: options.restoreMigrationViewport,
       unavailable: requested && !selected ? "The requested event or exact version is unavailable at this boundary." : null });
     signal?.addEventListener("abort", () => state.resizeObserver?.disconnect(), { once: true });
   }
@@ -1706,6 +1725,13 @@
         const history = historyResponse.ok ? await historyResponse.json() : null;
         if (!cursor && !checkpointListing && globalObject.edgeZoneMapping) {
           detail.near_miss_events = globalObject.edgeZoneMapping.nearMissEvidence(detail, history).rows;
+        }
+        if (options.docked && globalObject.edgeZoneMapping) {
+          componentState.dockMappingScope = globalObject.edgeZoneMapping.readScope(detail, {
+            checkpoint: checkpointOf(detail), legacyTime: initialTime, history, intelligence: detail.structural_intelligence,
+            instrument: { symbol, id: history?.evidence_snapshot?.instrument_id || null },
+            ticker: globalObject.edgeZoneMapping.tickerIdentity(symbol, detail),
+          });
         }
         if (mssResponse?.ok && history && globalObject.edgeSymbolInvestigation) {
           const readout = await mssResponse.json();

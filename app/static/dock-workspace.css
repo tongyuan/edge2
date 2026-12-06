@@ -3,14 +3,25 @@
 .dock-shell { min-height: 100dvh; padding: 10px; }
 .dock-opportunity-map { display: grid; min-width: 0; height: calc(100dvh - 20px); }
 .dock-opportunity-map[hidden], .dock-inbox[hidden] { display: none; }
-.dock-opportunity-map .docked-opportunity-map-panel { display: flex; min-width: 0; min-height: 0; height: 100%; flex-direction: column; overflow: hidden; }
+.dock-opportunity-map .docked-opportunity-map-panel { display: flex; min-width: 0; min-height: 0; height: 100%; flex-direction: column; overflow: auto; }
 .dock-opportunity-map .opportunity-panel-heading { flex: 0 0 auto; padding: 10px 12px; }
-.dock-opportunity-map .opportunity-chart-scroll { display: flex; min-width: 0; min-height: 260px; flex: 1 1 auto; padding: 6px 8px 0; overflow: hidden; }
-.dock-opportunity-map .opportunity-map-canvas { width: 100%; min-width: 0; height: 100%; }
+.dock-opportunity-map .opportunity-chart-scroll { display: flex; min-width: 0; min-height: 260px; flex: 1 0 260px; width: auto; margin: 6px 8px 0; padding: 0; overflow: hidden; }
+.dock-opportunity-map .docked-opportunity-map-panel .opportunity-map-canvas { width: 100%; min-width: 0; height: 100%; max-height: none; }
 .dock-opportunity-map .opportunity-map-legend { flex: 0 0 auto; padding: 8px 12px; }
 .dock-opportunity-map .dock-selected-evidence { flex: 0 0 auto; border-top: 1px solid var(--line-soft); background: #0e161f; }
 .dock-opportunity-map .dock-selected-evidence > summary { min-height: 36px; padding: 10px 14px; color: #bfeada; cursor: pointer; font-size: .64rem; font-weight: 800; }
-.dock-opportunity-map .dock-selected-evidence .opportunity-selected-event { border-top: 1px solid var(--line-soft); }
+.dock-opportunity-map .dock-selected-evidence .opportunity-selected-event {
+  min-height: 0;
+  max-height: max(140px, 26dvh);
+  overflow: auto;
+  border-top: 1px solid var(--line-soft);
+}
+.dock-selected-evidence .investigation-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(124px, 100%), 1fr)); }
+.dock-selected-evidence .opportunity-selected-event-grid dd { min-width: 0; overflow-wrap: anywhere; }
+.dock-selected-evidence .opportunity-selected-event-heading { flex-wrap: wrap; }
+.dock-selected-evidence .opportunity-selected-event-heading > span { min-width: 0; }
+.dock-selected-evidence .investigation-evidence-heading { flex-wrap: wrap; }
+.dock-opportunity-map .opportunity-map-panel.maximized .opportunity-chart-scroll { padding: 0; overflow: hidden; }
 .dock-inbox { display: flex; flex-direction: column; min-height: calc(100dvh - 20px); padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: #0e161f; }
 .dock-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--line-soft); }
 .dock-header p, .dock-header h1 { margin: 0; }.dock-header p { color: var(--accent); font-size: .58rem; font-weight: 800; letter-spacing: .1em; }.dock-header h1 { margin: 3px 0; font-size: 1.05rem; }.dock-header span { color: var(--muted); font-size: .65rem; }

@@ -139,8 +139,59 @@
     return target;
   }
 
+  function workspacePath(symbol, origin, changes = {}) {
+    const base = globalObject.location.origin;
+    const target = new URL("/mrz/symbols", base);
+    try {
+      const candidate = new URL(origin, base);
+      if (candidate.origin === base && candidate.pathname === target.pathname
+        && !candidate.username && !candidate.password && !candidate.searchParams.has("chart_only")
+        && candidate.searchParams.get("symbol")?.toUpperCase() === symbol.toUpperCase()) {
+        target.search = candidate.search;
+        target.hash = candidate.hash;
+      }
+    } catch { /* Fall back to the embedded workspace. */ }
+    const params = target.searchParams;
+    params.set("symbol", symbol.toUpperCase());
+    params.set("tab", "map");
+    for (const [key, value] of Object.entries(changes)) {
+      if (value == null || value === "") params.delete(key);
+      else params.set(key, value);
+    }
+    return target.pathname + target.search + target.hash;
+  }
+
+  function captureWorkspace(symbol) {
+    const map = globalObject.document.querySelector("#symbolMapPanel .opportunity-map-panel")?.dataset;
+    const migration = globalObject.document.querySelector("#migrationPathCanvas")?.dataset;
+    const { pathname, search, hash } = globalObject.location;
+    return workspacePath(symbol, pathname + search + hash, {
+      map_range: map?.rangeDays, map_view_start: map?.viewStart, map_view_end: map?.viewEnd, map_stdev: map?.stdev,
+      map_stdev_timeframe: map?.stdevTimeframe, map_stdev_depth: map?.stdevDepth,
+      migration_start: migration?.windowStart, migration_size: migration?.windowSize,
+      migration_price_zoom: migration?.priceZoom,
+    });
+  }
+
+  function undock(symbol, origin, changes) {
+    const path = workspacePath(symbol, origin, changes);
+    try {
+      const opener = globalObject.opener;
+      if (opener && !opener.closed && opener.location.origin === globalObject.location.origin) {
+        opener.location.assign(path);
+        try { opener.focus(); } catch { /* Navigation has already succeeded. */ }
+        globalObject.close();
+        return;
+      }
+    } catch { /* An inaccessible opener cannot receive the return navigation. */ }
+    globalObject.location.replace(path);
+  }
+
   const exported = {
     canDock,
+    captureWorkspace,
+    workspacePath,
+    undock,
     createDockButton,
     decorateDockButton,
     dockUrl,

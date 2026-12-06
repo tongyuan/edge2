@@ -81,4 +81,27 @@ for (const feature of ["opportunity-map", "migration-path"]) {
   assert.equal(url.searchParams.get("checkpoint"), checkpoint);
 }
 
+const origin = "/mrz/symbols?symbol=XCUUSD&return=%2Fmrz%2Fwatchlists%3Fexpand%3D25&event=mss%3Atest";
+const returned = new URL(docking.workspacePath("XCUUSD", origin, { migration_start: 2 }), global.location.origin);
+assert.equal(returned.searchParams.get("return"), "/mrz/watchlists?expand=25");
+assert.equal(returned.searchParams.get("event"), "mss:test");
+assert.equal(returned.searchParams.get("migration_start"), "2");
+for (const unsafe of [
+  "//other.example/mrz/symbols?symbol=XCUUSD",
+  "/mrz/symbols?symbol=ETHUSDT&event=other",
+  "/mrz/symbols?symbol=XCUUSD&chart_only=1",
+  "/dock/opportunity-map/XCUUSD",
+]) {
+  assert.equal(docking.workspacePath("XCUUSD", unsafe), "/mrz/symbols?symbol=XCUUSD&tab=map");
+}
+let inPlace, openerDestination, closed = false;
+global.location.replace = (path) => { inPlace = path; };
+docking.undock("XCUUSD", null);
+assert.equal(inPlace, "/mrz/symbols?symbol=XCUUSD&tab=map");
+global.opener = { location: { origin: global.location.origin, assign: (path) => { openerDestination = path; } }, focus() {} };
+global.close = () => { closed = true; };
+docking.undock("XCUUSD", origin);
+assert.equal(openerDestination, docking.workspacePath("XCUUSD", origin));
+assert.equal(closed, true);
+
 console.log("Docking tests passed");

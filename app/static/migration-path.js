@@ -387,7 +387,7 @@
     context.strokeStyle = "#6f8293"; context.beginPath(); context.moveTo(pad.left, pad.top + height); context.lineTo(cssWidth - pad.right, pad.top + height); context.stroke();
   }
 
-  function selectRecord(record, { reveal = true } = {}) { if (!record) return; if (model.onSelection) { model.onSelection(record); return; } model.selected = record; renderDetail(record); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = !reveal; draw(); }
+  function selectRecord(record, { reveal = true } = {}) { if (!record) return; if (model.onSelection) { model.onSelection(record); return; } model.selected = record; if (model.chartOnly) model.activeMss = null; renderDetail(record); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = !reveal; draw(); }
   function shiftWindow(direction) {
     const previousStart = model.windowStart; const step = Math.max(1, model.windowSize - 1);
     model.windowStart = clampWindowStart(model.records.length, model.windowStart + (direction * step), model.windowSize);
@@ -440,8 +440,8 @@
     const preserve = onSelection && model.onSelection === onSelection && model.symbol === symbol;
     const keepViewport = Boolean(preserve && model.manualViewport);
     const windowSize = keepViewport ? Math.max(1, Math.min(model.windowSize, records.length))
-      : chartOnly && requestedSize > 0 ? Math.min(records.length || 1, requestedSize) : initialWindow.size;
-    let windowStart = chartOnly && Number.isFinite(requestedStart)
+      : requestedSize > 0 ? Math.min(records.length || 1, requestedSize) : initialWindow.size;
+    let windowStart = Number.isFinite(requestedStart)
       ? clampWindowStart(records.length, requestedStart, windowSize) : initialWindow.start;
     if (keepViewport) {
       const prior = records.findIndex((record) => record.event_key === model.records[model.windowStart]?.event_key);
@@ -458,7 +458,7 @@
     model = { ...model, symbol, records, developments, selectedDevelopment, migrationCount, generated: false,
       selected, hits: [], windowStart, windowSize, initialWindow, formatPrice, exactTime, chartOnly, intelligence,
       onSelection,
-      activeMss: null, manualViewport: keepViewport, priceZoom: preserve ? model.priceZoom : 0,
+      activeMss: null, manualViewport: keepViewport, priceZoom: preserve ? model.priceZoom : Math.max(-3, Math.min(3, Number(params.get("migration_price_zoom")) || 0)),
       priceFormatter: new Intl.NumberFormat("en-US", { minimumFractionDigits: precision, maximumFractionDigits: precision }),
       pointers: new Map(), pinchDistance: 0, suppressClick: false };
     const count = migrationCount; byId("#migrationCountBadge").textContent = countLabel(count); byId("#migrationEmptyState").hidden = count > 0; byId("#migrationGenerateButton").hidden = count === 0; byId("#migrationPathPanel").hidden = true; byId("#migrationLimitedNote").hidden = count === 0 || count > 3;
@@ -478,25 +478,24 @@
     globalObject.edgeDocking?.decorateDockButton?.(dock, chartOnly ? "Undock MRZ Migration Path" : "Dock MRZ Migration Path");
     dock.hidden = !chartOnly && !globalObject.edgeDocking?.canDock?.();
     dock.onclick = () => {
-      const viewport = { windowStart: model.windowStart, windowSize: model.windowSize,
+      const docking = globalObject.edgeDocking;
+      const viewport = { windowStart: model.windowStart, windowSize: model.windowSize, priceZoom: model.priceZoom,
         selectedEventId: model.selected?.event_key, mssEventId: model.activeMss?.canonical_event_id };
       if (chartOnly) {
-        const returnPath = params.get("return");
-        const target = new URLSearchParams(returnPath?.startsWith("/mrz/symbols?")
-          ? returnPath.slice(returnPath.indexOf("?") + 1) : "");
-        target.delete("chart_only");
-        target.set("symbol", symbol);
-        target.set("focus", "migration-path");
-        target.set("migration_start", String(viewport.windowStart));
-        target.set("migration_size", String(viewport.windowSize));
-        if (viewport.selectedEventId) target.set("migration_event", viewport.selectedEventId);
-        if (viewport.mssEventId) target.set("event", viewport.mssEventId);
-        if (checkpoint) target.set("checkpoint", checkpoint);
-        else if (legacyTime) target.set("as_known_at", legacyTime);
-        globalObject.edgeDocking?.openInMain?.(`/mrz/symbols?${target}`);
+        const origin = params.get("return");
+        const event = viewport.mssEventId || viewport.selectedEventId;
+        const changed = viewport.selectedEventId && (viewport.selectedEventId !== params.get("migration_event")
+          || !new URL(docking.workspacePath(symbol, origin), globalObject.location.origin).searchParams.has("event"));
+        const selection = changed && !model.activeMss && (origin || params.has("migration_event") || model.selected !== model.records.at(-1))
+          ? { event, event_kind: null, evidence_id: null, version_id: null, development: null } : {};
+        docking.undock(symbol, origin, {
+          ...selection, ...(viewport.mssEventId && { event: viewport.mssEventId, event_kind: model.activeMss.event_type }),
+          migration_start: viewport.windowStart, migration_size: viewport.windowSize, migration_price_zoom: viewport.priceZoom,
+          checkpoint, as_known_at: checkpoint ? null : legacyTime,
+        });
         return;
       }
-      const opened = globalObject.edgeDocking?.openMigrationPath?.(symbol, { returnUrl: `${globalObject.location.pathname}${globalObject.location.search}`, checkpoint, asKnownAt: legacyTime, ...viewport });
+      const opened = docking?.openMigrationPath(symbol, { returnUrl: docking.captureWorkspace(symbol), checkpoint, asKnownAt: legacyTime, ...viewport });
       if (!opened) globalObject.alert?.("The dock window was blocked. Allow pop-ups for EDGE and try again.");
     };
     const canvas = byId("#migrationPathCanvas"); canvas.onclick = (event) => { if (model.suppressClick) { model.suppressClick = false; return; } const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top, true); if (hit) selectRecord(hit.record); else dismissDetail(); };
