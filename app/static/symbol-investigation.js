@@ -258,26 +258,27 @@
         ? "Copy Selected is unavailable for Near Miss in Historical Replay."
         : selected.exportIssue || "The selected candidate could not be matched to the export evidence."));
     }
-    field(headline, isMss ? "Opportunity" : "Opportunity direction",
-      isOpportunity ? selected.category : isMss && selected.opportunity_status ? selected.direction : null);
+    const bias = { BUY: "bullish", SELL: "bearish" }[isOpportunity ? selected.category : selected.direction];
+    field(headline, "MSS Bias", bias && (isOpportunity || (isMss && selected.opportunity_status))
+      ? bias[0].toUpperCase() + bias.slice(1) : null);
     const status = human(selected.opportunity_status);
-    field(headline, "Opportunity Status", isMss && historical && status ? `${status} at replay boundary` : status);
+    field(headline, "Bias status", isMss && historical && status ? `${status} at replay boundary` : status);
     if (selected.unified) {
       const { support, lifecycle, trigger, broken_pivot: pivot } = selected;
       field(headline, "Triggering migration", trigger.sequence ? `#${trigger.sequence}` : null);
       field(headline, "Broken confirmed pivot", [pivot.classification, pivot.sequence && `#${pivot.sequence}`].filter(Boolean).join(" "));
       field(headline, "Structural break", support ? (support.structurally_intact ? "Intact" : "Invalidated") : "Validity unavailable");
-      field(headline, "Opportunity support", support?.active_lifecycle_eligible ? `Supports current ${selected.direction}`
-        : selected.currentLifecycle ? `Invalidated support for current ${selected.direction}`
-          : lifecycle?.closure?.reason === "opposing_mss" ? "Opportunity replaced" : "No current support from this break");
+      field(headline, "Bias support", support?.active_lifecycle_eligible ? `Supports current ${bias} bias`
+        : selected.currentLifecycle ? `Invalidated support for current ${bias} bias`
+          : lifecycle?.closure?.reason === "opposing_mss" ? "Bias replaced" : "No current support from this break");
       if (support?.invalidation) {
         const invalidation = support.invalidation;
         field(headline, "Invalidating migration",
           [invalidation.sequence && `#${invalidation.sequence}`, invalidation.midpoint, exactTime(invalidation.occurred_at)].filter(Boolean).join(" · "));
       }
-      if (lifecycle?.closure) field(headline, "Opportunity ended", exactTime(lifecycle.closure.migration.occurred_at));
+      if (lifecycle?.closure) field(headline, "Bias ended", exactTime(lifecycle.closure.migration.occurred_at));
       if (selected.currentLifecycle) {
-        field(headline, "Opportunity since", exactTime(lifecycle.commenced_at));
+        field(headline, "Bias since", exactTime(lifecycle.commenced_at));
         field(headline, "Intact supporting MSS", String(lifecycle.intact_support_count));
       }
     }

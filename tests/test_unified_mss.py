@@ -39,7 +39,80 @@ def fixture_event(row, reference, direction, n):
     }
 
 
+def lifecycle_counter_fixtures(primary="SOLUSDT", other="SUIUSDT", start=START):
+    rows = migration_rows([140, 110, 105, 124, 116, 106, 120, 135], symbol=primary)
+    peer_rows = migration_rows([140, 110], symbol=other)
+    for row in rows + peer_rows:
+        row["occurred_at"] += start - START
+
+    def event(row, reference, direction, event_id):
+        result = fixture_event(row, reference, direction, event_id)
+        result["canonical_instrument_id"] = row["symbol"]
+        result["broken_pivot"]["classification"] = "LH" if direction == "BUY" else "HL"
+        result["trigger"]["midpoint"] = str(row["new_core_mrz_midpoint"])
+        return result
+
+    def projection(symbol, migrations, events):
+        _, active = replay_opportunities(migrations, events)
+        return {"canonical_instrument_id": symbol, "current_opportunity": active,
+                "coverage": {"status": "available"}, "mss_history": events}
+
+    events = [event(rows[index], price, direction, index) for index, price, direction in [
+        (1, 130, "SELL"), (2, 120, "SELL"), (4, 112, "BUY"), (7, 130, "BUY"),
+    ]]
+    groups = [{"id": 2, "name": "Crypto", "member_symbols": [primary, other]},
+              {"id": 5, "name": "Overlap", "member_symbols": [primary]}]
+    peer = projection(other, peer_rows, [event(peer_rows[1], 150, "SELL", "peer")])
+    for prefix in range(1, len(rows) + 1):
+        seen = [item for item in events if datetime.fromisoformat(item["occurred_at"]) <= rows[prefix - 1]["occurred_at"]]
+        yield groups, {primary: projection(primary, rows[:prefix], seen), other: peer if prefix >= 2 else projection(other, [], [])}, rows[prefix - 1]["occurred_at"]
+
+
 class UnifiedMssTests(TestCase):
+    def test_active_bias_and_tracker_reconcile_at_every_lifecycle_transition(self):
+        expected = [
+            (0, 0, 0, 0, 0, 0, None),    # No MSS has occurred yet.
+            (0, 2, 0, 2, 0, 2, 1),       # Establish bearish bias in both groups.
+            (0, 2, 0, 2, 0, 3, 2),       # Reinforce without incrementing symbols.
+            (0, 2, 0, 2, 0, 3, 1),       # One support invalidates.
+            (1, 1, 2, 1, 1, 3, 1),       # Replace bearish with bullish. Crypto retains the peer.
+            (0, 1, 0, 1, 1, 3, None),    # Complete invalidation without opposing MSS.
+            (0, 1, 0, 1, 1, 3, None),    # Superseded and invalidated biases cannot revive.
+            (1, 1, 2, 1, 2, 3, 1),       # Fresh bullish MSS establishes new bias.
+        ]
+        fixtures = list(lifecycle_counter_fixtures())
+        for (groups, projections, cutoff), facts in zip(fixtures, expected, strict=True):
+            buy, sell, buy_groups, sell_groups, buy_signals, sell_signals, support = facts
+            active = projections["SOLUSDT"]["current_opportunity"]
+            with self.subTest(cutoff=cutoff):
+                readout = aggregate_groups(groups, projections, "20D", cutoff)
+                self.assertEqual([readout[k] for k in ["buy_unique_symbols", "sell_unique_symbols",
+                                                       "buy_groups", "sell_groups"]],
+                                 [buy, sell, buy_groups, sell_groups])
+                self.assertEqual(readout["mss_count"], buy_signals + sell_signals)
+                self.assertEqual(sum(event["direction"] == "BUY" for event in readout["mss_events"]), buy_signals)
+                self.assertEqual(active["intact_support_count"] if active else None, support)
+                for group, expected_member_count in zip(readout["groups"], (2, 1), strict=True):
+                    self.assertEqual(group["member_count"], expected_member_count)
+                    for direction in ("BUY", "SELL"):
+                        contributors = group["qualifying_members"][direction]
+                        self.assertEqual(len(contributors), group["opportunity_counts"][direction])
+                        matching = [row for row in contributors if row["symbol"] == "SOLUSDT"]
+                        self.assertEqual(bool(matching), bool(active and active["direction"] == direction))
+                        if matching:
+                            self.assertEqual(matching[0]["opportunity_id"], active["opportunity_id"])
+                            self.assertEqual(matching[0]["intact_support_count"], support)
+
+        groups, projections, cutoff = fixtures[-1]
+        for period, signals in [("24H", 1), ("5D", 2), ("20D", 5)]:
+            readout = aggregate_groups(groups, projections, period, cutoff)
+            self.assertEqual(readout["mss_count"], signals)
+            self.assertEqual((readout["buy_unique_symbols"], readout["sell_unique_symbols"]), (1, 1))
+            expired = aggregate_groups(groups, projections, period, cutoff + timedelta(days=20))
+            self.assertEqual(expired["mss_count"], 0)
+            self.assertEqual((expired["buy_unique_symbols"], expired["sell_unique_symbols"]), (1, 1))
+
+
     def test_bearish_and_bullish_exact_prefix_extensions(self):
         for direction, prices in [
             ("SELL", [110, 100, 120, 105, 115, 100, 95]),

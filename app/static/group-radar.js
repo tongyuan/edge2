@@ -5,7 +5,8 @@
   const eventKinds = { NM: "MRZ_NEAR_MISS", ACT: "MRZ_ACTIVATED", MRZ: "MRZ_MIGRATED", SD: "STDEV_OBSERVATION" };
   const trackerKeys = { NM: "near_miss", ACT: "activation", MRZ: "mrz" };
   const breadthLabels = { HH: "Higher High", HL: "Higher Low", LH: "Lower High", LL: "Lower Low" };
-  const directions = ["BUY", "SELL"];
+  const biasLabels = { BUY: "Bullish", SELL: "Bearish" };
+  const directions = Object.keys(biasLabels);
   const migrationLabels = ["Ascending", "Descending", "Transitional", "Undetermined"];
   const ipdaLabels = ["Premium", "Equilibrium", "Discount", "Unavailable"];
   const ui = globalObject.edgeInterface;
@@ -133,13 +134,21 @@
       return { ...group, breadth, qualifying_members, evaluation,
         coverage: coverageFor(group.member_count, evaluation.length, group.reconciliation_members.length) };
     });
+    const records = readout.mss_events.map((event) => events.get(event.mss_id));
+    const signalCounts = mssDirectionCounts(records);
     return { ...readout, unified: true, groups, coverage_complete: !withheld.size,
       coverage: coverageFor(allMembers.size, withOpportunity.size, withheld.size),
       reconciliation: [...withheld.values()],
       unique_symbols: Object.fromEntries(directions.map((direction) => [direction, [...unique[direction].values()]])),
-      tracker: { count: readout.mss_count, records: readout.mss_events.map((event) => events.get(event.mss_id)),
+      tracker: { count: readout.mss_count, records, signalCounts,
         groups: Object.fromEntries(groups.map((group) => [String(group.group_id), group.mss_count])) },
     };
+  }
+
+  function mssDirectionCounts(records) {
+    const counts = { BUY: 0, SELL: 0 };
+    for (const row of records) counts[row.direction] += 1;
+    return counts;
   }
 
   function verifiedCoverage(coverage) {
@@ -147,7 +156,7 @@
   }
 
   function coverageText(coverage) {
-    if (!coverage) return "Opportunity coverage unavailable";
+    if (!coverage) return "MSS bias coverage unavailable";
     const verified = verifiedCoverage(coverage);
     const counts = [[coverage.warming_up, "warming up"], [coverage.unavailable, "unavailable"],
       [coverage.reconciliation, "requiring reconciliation"]];
@@ -184,7 +193,7 @@
   }
 
   function labelFilter(filter) {
-    if (filter.startsWith("route:")) return `${filter.slice(6)} Groups`;
+    if (filter.startsWith("route:")) return `${biasLabels[filter.slice(6)]} Groups`;
     if (filter.startsWith("event:")) return ui.trackerLabel(filter.slice(6));
     return "All Groups";
   }
@@ -240,6 +249,35 @@
       metric.setAttribute("aria-expanded", String(selected));
     }
     return metric;
+  }
+
+  function mssTrackerTile(overview, options) {
+    const tile = element("div", "radar3-tracker tone-mss radar3-mss-tile");
+    const count = trackerCount(overview, "MSS");
+    const selected = options.drawer?.type === "tracker" && options.drawer.category === "MSS"
+      && !options.drawer.groupId && !options.drawer.symbol ? options.drawer.direction : null;
+    const control = (direction, label, tone = "") => {
+      const item = button(label, `radar3-mss-control ${tone}`, count === null ? null : () =>
+        options.onDrawer({ type: "tracker", category: "MSS", direction }),
+      direction === "all" ? "tracker:MSS" : `tracker:MSS:${direction}`);
+      if (!item.disabled) {
+        item.setAttribute("aria-haspopup", "dialog");
+        item.setAttribute("aria-expanded", String(selected === direction));
+      }
+      return item;
+    };
+    const total = control("all", `MSS ${count ?? "Unavailable"}`);
+    total.setAttribute("aria-label", `Migration Structure Shift · ${count ?? "Unavailable"}`);
+    tile.append(total);
+    if (count !== null) {
+      const signals = element("div", "radar3-mss-signals");
+      for (const direction of directions) {
+        signals.append(control(direction, `${direction} ${overview.radar_mss.signalCounts[direction]}`,
+          `tone-${direction.toLowerCase()}`));
+      }
+      tile.append(signals);
+    }
+    return tile;
   }
 
   function breadthTotals(data, groupId) {
@@ -298,29 +336,29 @@
     for (const category of Object.keys(breadthLabels)) structureTiles.append(breadthButton(category, stats, options));
     evolution.append(structureTiles);
     if (options.separateBreadthAsOf && options.breadthAsOf) evolution.append(element("small", "radar3-coverage", `As of ${time(options.breadthAsOf)}`));
-    opportunities.append(element("h2", "", "Opportunities (Now)"));
+    opportunities.append(element("h2", "", "Active MSS Bias"));
     const routeTiles = element("div", "radar3-route-tiles");
     const data = options.opportunities;
     const verified = verifiedCoverage(data?.coverage) > 0;
-    const opportunityLimitation = !verified ? "Opportunity evidence is unavailable for this scope."
+    const opportunityLimitation = !verified ? "MSS bias evidence is unavailable for this scope."
       : !data.coverage_complete ? "Some symbols could not be evaluated. See reconciliation evidence." : "";
     for (const direction of directions) {
       const tile = element("div", `radar3-route tone-${direction.toLowerCase()}`);
       const key = direction.toLowerCase();
       const groupFilter = button("", "radar3-opportunity-control",
         data?.[`${key}_groups`] > 0 ? () => options.onFilter(`route:${direction}`) : null, `filter:${direction}`);
-      describeMetric(groupFilter, `${direction} Groups`, opportunityLimitation);
+      describeMetric(groupFilter, `${biasLabels[direction]} Groups`, opportunityLimitation);
       groupFilter.setAttribute("aria-pressed", String(filter === `route:${direction}`));
       groupFilter.append(element("span", "", "Groups"), element("strong", "", verified ? data[`${key}_groups`] : "Unavailable"));
       const unique = button("", "radar3-opportunity-control",
         data?.[`${key}_unique_symbols`] > 0 ? () => options.onDrawer({ type: "unique", route: direction }) : null, `unique:${direction}`);
-      describeMetric(unique, `${direction} Unique Symbols`, opportunityLimitation);
+      describeMetric(unique, `${biasLabels[direction]} Unique Symbols`, opportunityLimitation);
       if (!unique.disabled) {
         unique.setAttribute("aria-haspopup", "dialog");
         unique.setAttribute("aria-expanded", String(options.drawer?.type === "unique" && options.drawer.route === direction));
       }
       unique.append(element("span", "", "Unique Symbols"), element("strong", "", verified ? data[`${key}_unique_symbols`] : "Unavailable"));
-      tile.append(element("h3", "", direction), groupFilter, unique);
+      tile.append(element("h3", "", biasLabels[direction]), groupFilter, unique);
       routeTiles.append(tile);
     }
     opportunities.append(routeTiles);
@@ -332,6 +370,10 @@
     tracker.append(element("h2", "", `Tracker Events (${options.window})`));
     const metrics = element("div", "radar3-tracker-tiles");
     for (const category of categories) {
+      if (category === "MSS") {
+        metrics.append(mssTrackerTile(overview, options));
+        continue;
+      }
       metrics.append(trackerButton(category, trackerCount(overview, category),
         () => options.onDrawer({ type: "tracker", category }), `tracker:${category}`, false,
         options.drawer?.type === "tracker" && options.drawer.category === category && !options.drawer.groupId,
@@ -442,7 +484,7 @@
   }
 
   const memberFilters = [
-    ["all", "All Members"], ["BUY", "BUY"], ["SELL", "SELL"],
+    ["all", "All Members"], ...Object.entries(biasLabels),
     ...Object.keys(breadthLabels).map((name) => [name, name]),
     ...migrationLabels.map((name) => [name.toLowerCase(), name]),
     ...categories.filter((name) => name !== "SD").map((name) => [name, name]),
@@ -547,7 +589,7 @@
       return panel;
     }
     panel.append(table(["Symbol", "IPDA Location", "Migration Structure", "Structural Development",
-      "Opportunity", "Tracker Events", "Open"], visible.map((member) => {
+      "MSS Bias", "Tracker Events", "Open"], visible.map((member) => {
       const location = element("span", `radar4-location tone-${member.location?.endsWith("discount") ? "discount"
         : member.location?.endsWith("premium") ? "premium" : "equilibrium"}`, flowAbbreviations.get(member.location) || "Unavailable");
       const fullLocation = member.location_label || locationLabel(member.location);
@@ -576,7 +618,7 @@
       }
       return { cells: [element("strong", "", member.symbol), location, structure,
         development ? element("span", `radar3-breadth-pill tone-${development.toLowerCase()}`, development) : null,
-        member.opportunity ? button(member.opportunity,
+        member.opportunity ? button(biasLabels[member.opportunity],
           `radar3-breadth-pill tone-${member.opportunity.toLowerCase()}`,
           () => options.onDrawer({ type: "group", groupId: String(group.id), symbol: member.symbol, route: member.opportunity }),
           `group:${group.id}:${member.symbol}:${member.opportunity}`) : null,
@@ -613,7 +655,7 @@
       for (const direction of directions) {
         const value = evidence?.breadth[direction];
         if (!value?.verified_count) continue;
-        const pill = button(`${direction} ${value.verified_count}/${value.denominator} (${value.percentage}%) ›`,
+        const pill = button(`${biasLabels[direction]} ${value.verified_count}/${value.denominator} (${value.percentage}%) ›`,
           `radar3-breadth-pill tone-${direction.toLowerCase()}`,
           () => options.onDrawer({ type: "group", route: direction, groupId: String(group.id) }), `group:${group.id}:${direction}`);
         pill.setAttribute("aria-haspopup", "dialog");
@@ -662,20 +704,21 @@
   }
 
   function mssDrawer(options, group, content, rows) {
-    const labels = { all: "Total", BUY: "Bullish", SELL: "Bearish" };
+    const labels = { all: "Total", ...biasLabels };
+    const signals = mssDirectionCounts(rows);
     const direction = Object.hasOwn(labels, options.drawer.direction) ? options.drawer.direction : "all";
     const controls = element("div", "radar3-directions");
     controls.setAttribute("role", "group");
     controls.setAttribute("aria-label", "MSS direction");
     for (const [key, label] of Object.entries(labels)) {
-      const count = key === "all" ? rows.length : rows.filter((row) => row.direction === key).length;
+      const count = key === "all" ? rows.length : signals[key];
       const control = button(`${label} ${count}`, "quiet-button", () => options.onDirection(key));
       control.setAttribute("aria-pressed", String(direction === key));
       controls.append(control);
     }
     content.append(controls, element("p", "radar3-drawer-summary", "MSS by original occurrence"));
     const selected = direction === "all" ? rows : rows.filter((row) => row.direction === direction);
-    if (!selected.length) content.append(ui.status("empty", "No MSS matches this direction."));
+    if (!selected.length) content.append(ui.status("empty", rows.length ? "No MSS matches this direction." : "No MSS occurred in this period."));
     else content.append(table(["Symbol", "Canonical MSS evidence", "View"], selected.map((row) => {
       const detail = element("div", "radar3-evidence-stack");
       const pivot = row.pivot_type === "LH" ? "Lower High (LH)" : "Higher Low (HL)";
@@ -697,14 +740,13 @@
     const unit = category === "NM" ? "episode" : "event";
     content.append(element("p", "radar3-drawer-summary",
       `${[group?.name || "All tracked groups", symbol].filter(Boolean).join(" · ")} · ${count ?? "Unavailable"} ${unit}${count === 1 ? "" : "s"}`));
-    if (!rows.length) {
-      content.append(ui.status(count === null ? "unavailable" : "empty",
-        count === null ? "Tracker evidence unavailable." : category === "MSS"
-          ? "No MSS occurred in this period." : "No qualifying evidence in this period."));
+    if (category === "MSS" && count !== null) {
+      mssDrawer(options, group, content, rows);
       return;
     }
-    if (category === "MSS") {
-      mssDrawer(options, group, content, rows);
+    if (!rows.length) {
+      content.append(ui.status(count === null ? "unavailable" : "empty",
+        count === null ? "Tracker evidence unavailable." : "No qualifying evidence in this period."));
       return;
     }
     const directionLabels = { all: "Total", higher: "Higher", lower: "Lower", same_midpoint: "Unchanged", unknown: "Unknown" };
@@ -829,21 +871,21 @@
     const key = direction.toLowerCase();
     heading.classList.add(`tone-${key}`);
     if (group) {
-      heading.textContent = `${group.name} — ${direction} Opportunities`;
+      heading.textContent = `${group.name} — ${biasLabels[direction]} MSS Bias`;
       const stats = groupOpportunity(data, groupId);
       const value = stats.breadth[direction];
       const basis = element("div", "radar3-opportunity-basis");
-      basis.append(element("strong", "", group.name), element("span", "", `Direction · ${direction}`),
+      basis.append(element("strong", "", group.name), element("span", "", `Direction · ${biasLabels[direction]}`),
         element("span", "", `Members · ${value.denominator}`),
         element("span", "", `Qualifying Symbols · ${value.verified_count}`),
-        element("strong", `tone-${key}`, `${direction} ${value.verified_count}/${value.denominator} (${value.percentage}%)`));
+        element("strong", `tone-${key}`, `${biasLabels[direction]} ${value.verified_count}/${value.denominator} (${value.percentage}%)`));
       content.append(basis);
       if (!data.unified || stats.reconciliation_members.length) content.append(element("small", "radar3-coverage",
         data.unified ? `${stats.reconciliation_members.length} symbols require reconciliation` : coverageText(stats.coverage)));
     } else {
       const count = data[`${key}_groups`];
       const unique = data[`${key}_unique_symbols`];
-      heading.textContent = `${direction} Opportunities — Unique Symbols (${unique})`;
+      heading.textContent = `${biasLabels[direction]} MSS Bias — Unique Symbols (${unique})`;
       content.append(element("p", "radar3-drawer-summary",
         `${unique} active across ${count} group${count === 1 ? "" : "s"}`));
     }
@@ -854,8 +896,8 @@
     if (data.unified) {
       for (const row of rows) {
         const section = element("section", "radar3-evidence-stack radar3-opportunity-support");
-        section.append(element("strong", `tone-${key}`, `${row.symbol} · ${direction}`),
-          element("span", "", `Opportunity since ${time(row.commenced_at)} · ${row.intact_support_count} intact supporting MSS`),
+        section.append(element("strong", `tone-${key}`, `${row.symbol} · ${biasLabels[direction]}`),
+          element("span", "", `Bias since ${time(row.commenced_at)} · ${row.intact_support_count} intact supporting MSS`),
           element("span", "", row.groups.map((item) => item.name).join(", ")));
         const latest = row.supports.find((item) => item.mss_id === row.latest_supporting_mss_id);
         if (latest) section.append(namedMssLink(latest, `Latest supporting MSS · ${time(latest.occurred_at)}`, options, groupId));
@@ -874,14 +916,14 @@
       }
       return;
     }
-    content.append(table(["Symbol", "Verified opportunity evidence", "View"], rows.map((row) => {
+    content.append(table(["Symbol", "Verified MSS bias evidence", "View"], rows.map((row) => {
       const evidence = group ? categories.filter((category) => trackerRows(overview, category, group.id)
         .some((event) => event.symbol === row.symbol)) : [];
       const detail = element("div", "radar3-evidence-stack");
       const age = row.age_seconds;
       const ageLabel = age == null ? "Unavailable" : age >= 86400 ? `${Math.floor(age / 86400)}d`
         : age >= 3600 ? `${Math.floor(age / 3600)}h` : `${Math.floor(age / 60)}m`;
-      detail.append(element("strong", `tone-${key}`, direction),
+      detail.append(element("strong", `tone-${key}`, biasLabels[direction]),
         element("span", "", `Current IPDA · ${locationLabel(row.current_ipda_location)}`),
         element("span", "", `Formation IPDA · ${locationLabel(row.formation.formation_ipda_location)}`),
         element("span", "", `Formation age · ${ageLabel}`),
@@ -1063,7 +1105,8 @@
     if ((drawer.groupId && !group && !options.historicalBreadth)
       || (drawer.type === "tracker" && drawer.category !== "SD" && !(drawer.symbol
         ? trackerRows(overview, drawer.category, drawer.groupId).some((item) => item.symbol === drawer.symbol)
-        : trackerCount(overview, drawer.category, drawer.groupId) > 0))
+        : drawer.category === "MSS" && !drawer.groupId ? trackerCount(overview, "MSS") !== null
+          : trackerCount(overview, drawer.category, drawer.groupId) > 0))
       || (drawer.type === "breadth" && (!Object.hasOwn(breadthLabels, drawer.category)
         || (!options.historicalBreadth && !(breadthTotals(options.breadth, drawer.groupId)?.counts[drawer.category] > 0))))
       || (drawer.type === "coverage" && !options.opportunities?.reconciliation?.length)
@@ -1085,7 +1128,7 @@
     else if (drawer.type === "location-flow") locationFlowDrawer(overview, options, group, heading, content);
     else if (drawer.type === "breadth") structureDrawer(options, group, heading, content);
     else if (drawer.type === "coverage") {
-      heading.textContent = "Opportunity Reconciliation";
+      heading.textContent = "MSS Bias Reconciliation";
       content.append(element("p", "radar3-drawer-summary", options.opportunities.unified
         ? `${options.opportunities.reconciliation.length} symbols require reconciliation`
         : coverageText(options.opportunities.coverage)));
@@ -1140,7 +1183,7 @@
       count.textContent = searching ? `Groups (${matching.length} of ${filtered.length})` : `Groups (${filtered.length})`;
       if (matching.length) {
         results.replaceChildren(table(["Group", "Members", "IPDA Breadth (P / E / D)", "Location Flow",
-          "Migration Structure", "Structure Breadth", "Opportunity Breadth", `Tracker Events (${options.window})`, "View"],
+          "Migration Structure", "Structure Breadth", "MSS Bias Breadth", `Tracker Events (${options.window})`, "View"],
         tableRows(overview, matching, options), "radar3-results-table"));
       } else {
         const message = filterUnavailable ? "Evidence for the active filter is unavailable."

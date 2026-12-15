@@ -583,7 +583,7 @@
     }
     updateUrl({ flow_as_of: group ? window.as_of : null, flow_transition: drawer.transition,
       drawer: category || drawer.type, drawer_window: state.radarWindow || state.scope.window, drawer_group: drawer.groupId, drawer_symbol: drawer.symbol, drawer_route: drawer.route,
-      drawer_direction: null, stdev_route: null, stdev_timeframe: null, stdev_depth: null,
+      drawer_direction: drawer.direction, stdev_route: null, stdev_timeframe: null, stdev_depth: null,
       breadth_category: drawer.type === "breadth" ? drawer.category : null,
       breadth_snapshot: breadth?.checkpoint, breadth_snapshot_at: breadth?.as_of });
     pinDrawer();

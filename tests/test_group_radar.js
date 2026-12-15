@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const radar = require("../app/static/group-radar.js");
 
 test("unified Radar keeps two supports in one current opportunity across overlapping groups", () => {
-  const event = { mss_id: "newer", symbol: "EXAMPLE", trigger: { midpoint: "2390" },
+  const event = { mss_id: "newer", symbol: "EXAMPLE", direction: "SELL", trigger: { midpoint: "2390" },
     broken_pivot: { classification: "HL", midpoint: "2350" } };
   const life = { symbol: "EXAMPLE", opportunity_id: "opportunity", direction: "SELL",
     commenced_at: "2026-10-16T01:18:00Z", intact_support_count: 1,
@@ -24,6 +24,7 @@ test("unified Radar keeps two supports in one current opportunity across overlap
   assert.equal(view.unique_symbols.SELL[0].intact_support_count, 1);
   assert.deepEqual(view.unique_symbols.SELL[0].supports.map((item) => [item.mss_id, item.structurally_intact, item.occurred_at]),
     [["earlier", true, "2026-10-16T01:18:00Z"], ["newer", false, "2026-11-25T03:00:00Z"]]);
+  assert.deepEqual(view.tracker.signalCounts, { BUY: 0, SELL: 1 });
   assert.equal(view.tracker.records.length, 1);
   assert.deepEqual(view.tracker.records[0].group_ids, ["1", "2"]);
 });
@@ -72,6 +73,13 @@ test("MSS tracker uses sealed event scope independently of MRZ and current oppor
   assert.equal(radar.trackerCount(overview, "ACT"), 0);
   assert.equal(radar.trackerCount(overview, "SD"), null);
   assert.deepEqual(radar.filteredGroups(groups, overview, "event:MSS").map((g) => g.id), [1, 2]);
+});
+
+test("MSS signal breakdown separates verified zero from unavailable coverage", () => {
+  const view = radar.unifiedReadout({ groups: [], mss_count: 0, mss_events: [] }, []);
+  assert.deepEqual(view.tracker.signalCounts, { BUY: 0, SELL: 0 });
+  assert.equal(radar.trackerCount({ radar_mss: view.tracker }, "MSS"), 0);
+  assert.equal(radar.trackerCount({ radar_mss: null }, "MSS"), null);
 });
 
 test("coverage exposes unverifiable evaluation and gates retired or unsupported filters", () => {

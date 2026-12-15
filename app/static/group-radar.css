@@ -225,3 +225,9 @@
 .radar3-search .quiet-button { position: absolute; right: 3px; min-height: 30px; min-width: 30px; padding: 0; }
 .radar3-search .quiet-button[hidden] { display: none; }
 .radar3-empty .quiet-button { margin-top: .6rem; }
+
+.radar3-tracker.radar3-mss-tile:last-child { flex-wrap: wrap; gap: 2px 10px; }
+.radar3-mss-signals { display: flex; gap: 4px; }
+.radar3-mss-control { padding: 2px 7px; min-height: 26px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: inherit; font-size: .72rem; font-weight: 700; }
+.radar3-mss-control:not(:disabled) { cursor: pointer; }
+.radar3-mss-control:not(:disabled):hover, .radar3-mss-control[aria-expanded=true] { border-color: currentColor; }

@@ -586,8 +586,8 @@
     const coverage = opportunity?.coverage?.status;
     const qualified = ["verified_active", "available"].includes(coverage) ? opportunity.current_opportunity : null;
     let currentOpportunity = qualified && ["BUY", "SELL"].includes(qualified.direction)
-      ? element("span", `symbol-data-badge tone-${qualified.direction.toLowerCase()}`, qualified.direction)
-      : ["verified_inactive", "available", "no_mrz_history"].includes(coverage) ? "No active opportunity"
+      ? element("span", `symbol-data-badge tone-${qualified.direction.toLowerCase()}`, qualified.direction === "BUY" ? "Bullish" : "Bearish")
+      : ["verified_inactive", "available", "no_mrz_history"].includes(coverage) ? "No active MSS bias"
         : coverage === "warming_up" ? "Warming up"
           : ["reconciliation", "reconciliation_required"].includes(coverage) ? "Requires reconciliation" : "Unavailable";
     if (qualified?.latest_supporting_mss_id && onSupport) {
@@ -609,7 +609,7 @@
       return group;
     }));
     populate("#symbolOverviewRows", [["Instrument", name], ["IPDA Location", locationValue],
-      ["Active MRZ", range], ["Opportunity", currentOpportunity]]);
+      ["Active MRZ", range], ["MSS Bias", currentOpportunity]]);
     const sequence = element("span", "symbol-sequence");
     const entries = intelligence.recent_sequence_details?.length ? intelligence.recent_sequence_details
       : (intelligence.recent_sequence || []).map((type) => ({ type }));
