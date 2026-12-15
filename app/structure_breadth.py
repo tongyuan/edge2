@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from decimal import InvalidOperation
@@ -167,10 +168,13 @@ class StructureBreadth:
         self.checkpoint = checkpoint
         self.live = live
 
-    def read(self, end: datetime) -> dict:
+    def read(self, end: datetime, *, cursor=None, window: str | None = None, group_id: int | None = None) -> dict:
         checkpoint = self.checkpoint
-        with self.ledger._read() as cursor:
-            cursor.execute("SELECT id, name, member_symbols, updated_at FROM saved_symbol_groups ORDER BY id")
+        with (self.ledger._read() if cursor is None else nullcontext(cursor)) as cursor:
+            cursor.execute("""
+                SELECT id, name, member_symbols, updated_at FROM saved_symbol_groups
+                WHERE (%s::bigint IS NULL OR id = %s) ORDER BY id
+            """, (group_id, group_id))
             groups = cursor.fetchall()
             symbols = sorted({normalize_symbol(symbol) for group in groups for symbol in group["member_symbols"]})
             rows = self.ledger.read(checkpoint, kind=MRZ_KINDS, history=True, symbols=symbols, _publication_cursor=cursor)
@@ -218,10 +222,11 @@ class StructureBreadth:
             elif self.live and scope["pending"]:
                 instrument.unavailable = "publication_pending"
             evidence[symbol] = instrument
+        windows = (window,) if window is not None else LOCATION_HISTORY_WINDOWS
         return {"checkpoint": checkpoint.token, "as_of": end.isoformat(), "membership_basis": "current_saved_groups",
                 "wall_clock_publication_verified": False,
-                "windows": {window: self._aggregate(end - duration, end, evidence, scoped, memberships, groups)
-                            for window, duration in LOCATION_HISTORY_WINDOWS.items()}}
+                "windows": {key: self._aggregate(end - LOCATION_HISTORY_WINDOWS[key], end, evidence, scoped, memberships, groups)
+                            for key in windows}}
 
     @staticmethod
     def _aggregate(start, end, evidence, scoped, memberships, groups) -> dict:

@@ -1,5 +1,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
+const fs = require("node:fs");
+const vm = require("node:vm");
 const investigation = require("../app/static/symbol-investigation.js");
 const migration = require("../app/static/migration-path.js");
 
@@ -150,4 +152,30 @@ test("MSS reports the matching lifecycle status within the supplied evidence sco
   assert.equal(model([unrelated]).mss[0].opportunity_status, undefined);
   const refreshed = { ...formation, formation: { mss_id: "prior-mss" }, status: "replaced", transitions: [transition] };
   assert.equal(model([unrelated, refreshed]).mss[0].opportunity_status, "replaced");
+});
+
+
+test("refresh keeps the selected MSS proof and updates its lifecycle relationship", () => {
+  const window = { edgeChartViewport: require("../app/static/chart-viewport.js") };
+  vm.runInNewContext(fs.readFileSync(require.resolve("../app/static/opportunity-map.js"), "utf8"), { window });
+  const { retainSelection, refreshOpportunityViewport } = window.edgeOpportunityMap;
+  const before = { ...event, canonical_event_id: "mss:mss-1", category: "MSS", price: event.migration_midpoint,
+    opportunity_status: "verified_active", currentLifecycle: true };
+  const closed = { ...before, opportunity_status: "invalidated", currentLifecycle: false };
+  assert.equal(retainSelection(before, closed), closed);
+  const replacement = { ...closed, price: "148", opportunity_status: "replaced" };
+  const retained = retainSelection(before, replacement);
+  assert.equal(retained.price, "144");
+  assert.equal(retained.opportunity_status, "replaced");
+  assert.equal(retained.currentLifecycle, false);
+  assert.equal(retained.retainedEvidence, true);
+
+  const earlier = { ...detail, as_known_at: "2026-11-04T23:59:00Z" };
+  const latest = { ...earlier, as_known_at: "2026-11-05T00:01:00Z" };
+  const manual = { minimum: Date.parse("2026-11-01T00:00:00Z"), maximum: Date.parse("2026-11-02T00:00:00Z") };
+  const refreshed = refreshOpportunityViewport(earlier, latest, manual, 90);
+  assert.equal(refreshed.minimum, manual.minimum);
+  assert.equal(refreshed.maximum, manual.maximum);
+  const base = refreshOpportunityViewport(earlier, earlier, null, 90);
+  assert.equal(refreshOpportunityViewport(earlier, latest, base, 90).maximum, Date.parse(latest.as_known_at));
 });

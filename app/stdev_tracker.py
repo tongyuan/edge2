@@ -91,34 +91,39 @@ class StdevTracker:
     def __init__(self, database_url):
         self.database_url = database_url
 
-    def _receipts(self, event_ids, *, checkpoint, cutoff):
+    def _receipts(self, event_ids, *, checkpoint, cutoff, cursor=None):
         if not event_ids:
             return {}
-        with transaction(self.database_url) as connection, connection.cursor(cursor_factory=RealDictCursor) as cursor:
-            if checkpoint:
-                scope = "JOIN cel_publication p USING (capture_id) WHERE p.epoch_id=%s AND p.publication_no<=%s"
-                params = (checkpoint.epoch_id, checkpoint.publication_no)
-            else:
-                scope = "WHERE r.first_known_at<=%s"
-                params = (cutoff,)
-            cursor.execute(f"""
-                SELECT r.event_id, r.methodology, r.evidence_version, r.reference_policy, r.first_known_at, r.timeframes
-                FROM stdev_observation_receipt r {scope} AND r.event_id=ANY(%s)
-                ORDER BY r.id
-            """, (*params, event_ids))
-            receipts = defaultdict(list)
-            for row in cursor.fetchall():
-                receipts[row["event_id"]].append(row)
+        if cursor is None:
+            with transaction(self.database_url) as connection, connection.cursor(cursor_factory=RealDictCursor) as own_cursor:
+                return self._receipts(event_ids, checkpoint=checkpoint, cutoff=cutoff, cursor=own_cursor)
+        if checkpoint:
+            scope = "JOIN cel_publication p USING (capture_id) WHERE p.epoch_id=%s AND p.publication_no<=%s"
+            params = (checkpoint.epoch_id, checkpoint.publication_no)
+        else:
+            scope = "WHERE r.first_known_at<=%s"
+            params = (cutoff,)
+        cursor.execute(f"""
+            SELECT r.event_id, r.methodology, r.evidence_version, r.reference_policy, r.first_known_at, r.timeframes
+            FROM stdev_observation_receipt r {scope} AND r.event_id=ANY(%s)
+            ORDER BY r.id
+        """, (*params, event_ids))
+        receipts = defaultdict(list)
+        for row in cursor.fetchall():
+            receipts[row["event_id"]].append(row)
         return receipts
 
-    def project(self, observations, *, checkpoint=None, cutoff=None, groups=()):
+    def project(self, observations, *, checkpoint=None, cutoff=None, groups=(), cursor=None):
         by_id = {}
         for observation in observations:
             route = observation["route"]
             if (route, observation["observation_type"].lower()) not in {("BTD", "reclaim"), ("STR", "rejection")}:
                 continue
             by_id[observation.get("source_event_id") or observation["canonical_event_id"]] = observation
-        receipts = self._receipts(list(by_id), checkpoint=checkpoint, cutoff=cutoff)
+        scope = {"checkpoint": checkpoint, "cutoff": cutoff}
+        if cursor is not None:
+            scope["cursor"] = cursor
+        receipts = self._receipts(list(by_id), **scope)
 
         membership = defaultdict(list)
         for group in groups:

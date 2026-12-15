@@ -22,13 +22,14 @@ from app.activation_feasibility import ActivationFeasibilityService
 from app.cel import CanonicalEvidenceLedger, Checkpoint
 from app.cel_capture import CelIntegrityError, json_text
 from app.cel_opportunities import OpportunityEvidence
-from app.unified_mss import UnifiedMssEvidence
+from app.unified_mss import UnifiedMssEvidence, aggregate_groups
 from app.cel_replay import CanonicalReplay, legacy_verification
 from app.concentration import MIN_CLUSTER_OBSERVATIONS
 from app.config import Settings
 from app.domain import Route
 from app.group_tracking import SavedGroupInput, SavedGroupNameConflict, SavedGroupRevisionConflict
 from app.group_evidence import (
+    _radar_tracker,
     build_all_groups_evidence,
     build_named_group_evidence,
 )
@@ -125,9 +126,10 @@ def create_app(
 ) -> FastAPI:
     resolved = settings or Settings.from_env()
     operator_password = resolved.operator_password if resolved.app_env == "production" else None
-    candidate_regime = resolved.migration_regime_candidate and resolved.cel_replay_enabled and (
+    cel_reads_enabled = resolved.cel_replay_enabled and (
         resolved.app_env in {"development", "test"} or resolved.production_cel_reads
     )
+    candidate_regime = resolved.migration_regime_candidate and cel_reads_enabled
     configure_logging(resolved.log_level)
     repository = EdgeRepository(resolved.database_url)
     stdev_repository = StdevEvidenceRepository(resolved.database_url)
@@ -527,6 +529,150 @@ def create_app(
     def current_group_regimes(inputs):
         members = {symbol for group in inputs["groups"] for symbol in group["members"]}
         return UnifiedMssEvidence(evidence_ledger()).read(regime_symbols=members)
+
+    def workspace_seal(cursor):
+        seal = None
+        if cel_reads_enabled:
+            cursor.execute("""
+                SELECT e.epoch_id, e.head, p.recorded_at,
+                       (SELECT count(*) FROM cel_capture c
+                        LEFT JOIN cel_publication published USING (capture_id)
+                        WHERE c.epoch_id = e.epoch_id AND published.capture_id IS NULL) AS pending
+                FROM cel_epoch e
+                LEFT JOIN cel_publication p ON p.epoch_id = e.epoch_id AND p.publication_no = e.head
+                WHERE e.active
+            """)
+            seal = cursor.fetchone()
+        checkpoint = Checkpoint(seal["epoch_id"], seal["head"]) if seal and seal["head"] else None
+        return checkpoint, seal
+
+    def workspace_freshness(cursor, symbols, evaluated_at, checkpoint, seal):
+        cursor.execute("""
+            SELECT max(received_at) AS received_at FROM observations
+            WHERE symbol = ANY(%s) AND schema_version = '4.3' AND received_at <= %s
+        """, (symbols, evaluated_at))
+        return {
+            "evaluated_at": evaluated_at, "latest_observation_received_at": cursor.fetchone()["received_at"],
+            "cel": {
+                "checkpoint": checkpoint.token if checkpoint else None,
+                "published_at": seal["recorded_at"] if checkpoint else None,
+                "pending_captures": seal["pending"] if seal else None,
+            },
+        }
+
+    def group_evolution_readout(report):
+        # Send the fields rendered by Group Evolution and its activity drawer.
+        result = {key: report[key] for key in ("scope", "status", "group", "window", "location_flow", "activity", "near_miss")}
+        result["structural"] = {"current_distribution": report["structural"].get("current_distribution")}
+        result["structural_intelligence"] = {
+            key: report["structural_intelligence"].get(key) for key in ("summary", "developments")
+        }
+        result["directional"] = {"mrz_migrations": report["directional"].get("mrz_migrations")}
+        result["members"] = [{
+            **{key: member.get(key) for key in ("symbol", "mrz", "location", "location_label", "migration_structure",
+                "latest_structural_development", "route", "route_hypothesis", "route_hypothesis_label", "latest_activity_at")},
+            "structural_intelligence": {key: (member.get("structural_intelligence") or {}).get(key)
+                                        for key in ("recent_sequence", "migration_structure_label", "route_hypothesis")},
+        } for member in report["members"]]
+        result["radar_tracker"] = _radar_tracker([report])
+        return result
+
+    @application.get("/api/group-radar")
+    def live_group_radar(window: Literal["24H", "5D", "20D"] = Query("24H"),
+                         group_id: int | None = Query(None, ge=1)) -> JSONResponse:
+        """Evaluate all live Radar cards and groups at the same database snapshot."""
+        ledger = CanonicalEvidenceLedger(resolved.database_url)
+        payload = None
+        try:
+            with ledger._read() as cursor:
+                inputs = repository.group_evidence_inputs(window, group_id=group_id, connection=cursor.connection)
+                if inputs is None:
+                    raise HTTPException(status_code=404, detail="group_not_found")
+                end = inputs["as_of"]
+                groups = inputs["groups"]
+                symbols = sorted({symbol for group in groups for symbol in group["members"]})
+                checkpoint, seal = workspace_seal(cursor)
+                breadth = opportunities = None
+                if checkpoint:
+                    sealed = OpportunityEvidence(ledger, checkpoint, live=True)
+                    evaluations = UnifiedMssEvidence(ledger).project(
+                        cursor, sealed, sealed._scope(cursor), symbols, include_regime=candidate_regime,
+                    )
+                    if candidate_regime:
+                        inputs["migration_regimes"] = {
+                            symbol: data["migration_regime"] for symbol, data in evaluations.items()
+                        }
+                    membership = [{"id": group["id"], "name": group["name"], "member_symbols": group["members"]}
+                                  for group in sorted(groups, key=lambda group: group["id"])]
+                    opportunities = {
+                        "scope": "latest", "source_checkpoint": checkpoint.token, "evaluated_at": end.isoformat(),
+                        **aggregate_groups(membership, evaluations, window, end),
+                    }
+                    breadth = StructureBreadth(ledger, checkpoint, live=True).read(
+                        end, cursor=cursor, window=window, group_id=group_id,
+                    )
+                overview = (build_all_groups_evidence(inputs) if group_id is None
+                            else group_evolution_readout(build_named_group_evidence(inputs, groups[0])))
+                overview["radar_stdev"] = stdev_tracker.project(
+                    [_observation_event(row) for row in inputs["location_observations"] if row.received_at <= end],
+                    cutoff=end, groups=groups, cursor=cursor,
+                )
+                payload = {
+                    "overview": overview, "groups": groups if group_id is None else repository.saved_groups(connection=cursor.connection), "opportunities": opportunities, "breadth": breadth,
+                    "freshness": workspace_freshness(cursor, symbols, end, checkpoint, seal),
+                }
+        except HTTPException:
+            raise
+        except Exception:
+            LOGGER.exception("Live Group Radar snapshot failed")
+        if payload is None:
+            return JSONResponse({"detail": "group_evidence_unavailable"}, status_code=503,
+                                headers={"Cache-Control": "no-store"})
+        payload["freshness"]["served_at"] = datetime.now(timezone.utc)
+        return JSONResponse(jsonable_encoder(payload), headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/symbols/{symbol}/live-workspace")
+    def live_symbol_workspace(symbol: str) -> JSONResponse:
+        """Read native and sealed Symbol Workspace projections at one boundary."""
+        normalized = normalize_symbol(symbol)
+        ledger = CanonicalEvidenceLedger(resolved.database_url)
+        try:
+            with ledger._read() as cursor:
+                inputs = repository.opportunity_intelligence_inputs(symbols=[normalized], connection=cursor.connection)
+                end = inputs["as_of"]
+                detail = build_symbol_opportunity(inputs, normalized, as_known_at=end)
+                if detail is None:
+                    raise HTTPException(status_code=404, detail="opportunity_not_found")
+                detail["evidence_snapshot"] = legacy_verification()
+                detail["stdev"] = stdev_tracker.project(detail["observations"], cutoff=end, cursor=cursor)
+                history = repository.symbol_inspection_history(normalized, as_known_at=end, connection=cursor.connection)
+                history["evidence_snapshot"] = legacy_verification(end)
+                intelligence = repository.structural_intelligence(normalized, as_known_at=end, connection=cursor.connection)
+                checkpoint, seal = workspace_seal(cursor)
+                unified = sealed_history = opportunity = None
+                if checkpoint:
+                    sealed = OpportunityEvidence(ledger, checkpoint, live=True)
+                    unified = UnifiedMssEvidence(ledger).project(
+                        cursor, sealed, sealed._scope(cursor), [normalized], include_regime=candidate_regime,
+                    )[normalized]
+                    unified.update(source_checkpoint=checkpoint.token, evaluated_at=end.isoformat(), scope="latest")
+                    view = CanonicalReplay(ledger, normalized, checkpoint, _publication_cursor=cursor)
+                    sealed_history = view.history()
+                    if view.metadata["instrument_id"]:
+                        sealed_history["native_mrz_references"] = ledger.native_mrz_references(
+                            checkpoint, view.metadata["instrument_id"], cursor=cursor,
+                        )
+                    opportunity = sealed.symbol(normalized, cursor=cursor, view=view)
+                payload = {"detail": detail, "history": history, "intelligence": intelligence, "unified": unified,
+                           "sealed_history": sealed_history, "opportunity": opportunity,
+                           "freshness": workspace_freshness(cursor, [normalized], end, checkpoint, seal)}
+        except HTTPException:
+            raise
+        except Exception:
+            LOGGER.exception("Live Symbol Workspace snapshot failed", extra={"symbol": normalized})
+            raise HTTPException(status_code=503, detail="workspace_evidence_unavailable")
+        payload["freshness"]["served_at"] = datetime.now(timezone.utc)
+        return JSONResponse(jsonable_encoder(payload), headers={"Cache-Control": "no-store"})
 
     @application.get("/api/group-evidence")
     def all_group_evidence(
@@ -1145,9 +1291,7 @@ def create_app(
         return detail
 
     def evidence_ledger() -> CanonicalEvidenceLedger:
-        if not resolved.cel_replay_enabled or not (
-            resolved.app_env in {"development", "test"} or resolved.production_cel_reads
-        ):
+        if not cel_reads_enabled:
             raise HTTPException(status_code=404, detail="checkpoint_replay_unavailable")
         return CanonicalEvidenceLedger(resolved.database_url)
 

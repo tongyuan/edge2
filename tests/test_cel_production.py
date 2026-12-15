@@ -36,7 +36,7 @@ class ProductionCelAccessTests(unittest.TestCase):
 
     def test_public_and_webhook_credentials_do_not_open_operator_evidence(self):
         client = TestClient(create_app(PRODUCTION))
-        for path in (CHECKPOINT, "/api/group-structure-breadth", "/api/group-opportunities",
+        for path in (CHECKPOINT, "/api/group-radar", "/api/symbols/BTCUSDT/live-workspace", "/api/group-structure-breadth", "/api/group-opportunities",
                      "/api/opportunities/CAT?checkpoint=latest", "/api/notifications/inbox",
                      "/mrz/watchlists", "/mrz/symbols?symbol=CAT"):
             with self.subTest(path=path):

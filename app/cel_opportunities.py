@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
 
@@ -284,12 +285,12 @@ class OpportunityEvidence:
             return "verified_inactive", "both_references_verified"
         return "warming_up", "waiting_for_independent_prospective_references"
 
-    def symbol(self, symbol: str) -> dict:
+    def symbol(self, symbol: str, *, cursor=None, view=None) -> dict:
         symbol = normalize_symbol(symbol)
-        with self.ledger._read() as cursor:
+        with (self.ledger._read() if cursor is None else nullcontext(cursor)) as cursor:
             scope = self._scope(cursor)
             result = self._evaluations(cursor, scope, [symbol])[symbol]
-            view = CanonicalReplay(self.ledger, symbol, self.checkpoint, _publication_cursor=cursor)
+            view = view or CanonicalReplay(self.ledger, symbol, self.checkpoint, _publication_cursor=cursor)
             instrument_id = result["canonical_instrument_id"]
             events = self._events(cursor, scope, [instrument_id] if instrument_id else [])
             history = self._history(cursor, scope, result["canonical_instrument_id"], events)

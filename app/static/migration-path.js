@@ -428,17 +428,17 @@
     if (button) { button.textContent = active ? "↙" : "⛶"; button.title = active ? "Restore chart" : "Maximize chart"; button.setAttribute("aria-label", button.title); button.setAttribute("aria-pressed", String(Boolean(active))); }
     globalObject.setTimeout(draw, 0);
   }
-  function show({ preserveViewport = false, scroll = true, stateOnly = false } = {}) { if ((!model.migrationCount && !stateOnly) || !model.records.length) return; model.generated = true; if (!preserveViewport) model.windowStart = latestWindowStart(model.records.length, model.windowSize); if (!model.onSelection) model.selected ||= model.records.at(-1); byId("#migrationPathPanel").hidden = false; byId("#migrationGenerateButton").hidden = true; if (!model.onSelection) renderDetail(model.selected); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = true; renderWindowControls(); draw(); if (scroll) byId("#migrationPathPanel").scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }
+  function show({ preserveViewport = false, scroll = true, stateOnly = false, selectLatest = true } = {}) { if ((!model.migrationCount && !stateOnly) || !model.records.length) return; model.generated = true; if (!preserveViewport) model.windowStart = latestWindowStart(model.records.length, model.windowSize); if (!model.onSelection && selectLatest) model.selected ||= model.records.at(-1); byId("#migrationPathPanel").hidden = false; byId("#migrationGenerateButton").hidden = true; if (!model.onSelection) renderDetail(model.selected); const detail = byId("#migrationRecordDetail"); if (detail) detail.hidden = true; renderWindowControls(); draw(); if (scroll) byId("#migrationPathPanel").scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }
   function hide() { if (!canHidePath(model.chartOnly)) return; model.generated = false; byId("#migrationPathPanel").hidden = true; if (model.records.length) byId("#migrationGenerateButton").hidden = false; }
 
-  function setData({ symbol, migrations = [], states = [], developments = [], formatPrice, exactTime, checkpoint, legacyTime, autoShow = false, intelligence, onSelection }) {
+  function setData({ symbol, migrations = [], states = [], developments = [], formatPrice, exactTime, checkpoint, legacyTime, autoShow = false, intelligence, onSelection, refreshing = false }) {
     const source = states.length ? states : migrations; const records = prepareMigrationRecords(source); const precision = migrationPricePrecision(records); const migrationCount = migrations.length;
     const params = new URLSearchParams(globalObject.location.search); const requestedSize = Number(params.get("migration_size")); const requestedStart = params.has("migration_start") ? Number(params.get("migration_start")) : NaN;
     const chartOnly = params.get("chart_only") === "1";
     const initialWindow = onSelection ? sequenceWindow(records, intelligence)
       : { start: latestWindowStart(records.length), size: Math.min(DEFAULT_WINDOW_SIZE, Math.max(1, records.length)) };
-    const preserve = onSelection && model.onSelection === onSelection && model.symbol === symbol;
-    const keepViewport = Boolean(preserve && model.manualViewport);
+    const preserve = model.symbol === symbol && (refreshing || (onSelection && model.onSelection === onSelection));
+    const keepViewport = Boolean(preserve && (model.manualViewport || Number.isFinite(requestedStart)));
     const windowSize = keepViewport ? Math.max(1, Math.min(model.windowSize, records.length))
       : requestedSize > 0 ? Math.min(records.length || 1, requestedSize) : initialWindow.size;
     let windowStart = Number.isFinite(requestedStart)
@@ -449,8 +449,11 @@
     }
     const selectedDevelopment = developments.find((item) => String(item.id) === params.get("development")) || null;
     const requestedEvent = params.get("migration_event") || selectedDevelopment?.pivot_event_key;
-    const selected = onSelection ? null : records.find((record) => record.event_key === requestedEvent) || records.at(-1) || null;
-    if (!onSelection && requestedEvent && !Number.isFinite(requestedStart) && selected) {
+    const selected = preserve ? records.find((record) => record.event_key === model.selected?.event_key) || null
+      : onSelection ? null : records.find((record) => record.event_key === requestedEvent) || records.at(-1) || null;
+    const wasGenerated = preserve && model.generated;
+    const detailWasOpen = preserve && !byId("#migrationRecordDetail").hidden;
+    if (!preserve && !onSelection && requestedEvent && !Number.isFinite(requestedStart) && selected) {
       windowStart = clampWindowStart(records.length, records.indexOf(selected) - Math.floor(windowSize / 2), windowSize);
     }
     const wasHidden = preserve && model.migrationCount && !model.generated;
@@ -460,7 +463,8 @@
       onSelection,
       activeMss: null, manualViewport: keepViewport, priceZoom: preserve ? model.priceZoom : Math.max(-3, Math.min(3, Number(params.get("migration_price_zoom")) || 0)),
       priceFormatter: new Intl.NumberFormat("en-US", { minimumFractionDigits: precision, maximumFractionDigits: precision }),
-      pointers: new Map(), pinchDistance: 0, suppressClick: false };
+      pointers: preserve ? model.pointers : new Map(),
+      pinchDistance: preserve ? model.pinchDistance : 0, suppressClick: preserve && model.suppressClick };
     const count = migrationCount; byId("#migrationCountBadge").textContent = countLabel(count); byId("#migrationEmptyState").hidden = count > 0; byId("#migrationGenerateButton").hidden = count === 0; byId("#migrationPathPanel").hidden = true; byId("#migrationLimitedNote").hidden = count === 0 || count > 3;
     const panel = byId("#migrationPathPanel"); panel.classList.toggle("chart-maximized", Boolean(keepMaximized && count));
     const maximize = byId("#migrationMaximize");
@@ -538,12 +542,21 @@
     canvas.onkeydown = (event) => { if (event.key === "Escape") { dismissDetail(); return; } if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return; event.preventDefault(); const recordsNow = visibleRecords(); const selectedIndex = recordsNow.findIndex((record) => record === model.selected); const nextIndex = selectedIndex < 0 ? (event.key === "ArrowLeft" ? recordsNow.length - 1 : 0) : event.key === "ArrowLeft" ? selectedIndex - 1 : selectedIndex + 1; if (nextIndex >= 0 && nextIndex < recordsNow.length) selectRecord(recordsNow[nextIndex]); else shiftWindow(event.key === "ArrowLeft" ? -1 : 1); };
     resizeObserver?.disconnect(); if (typeof globalObject.ResizeObserver === "function") { resizeObserver = new globalObject.ResizeObserver(draw); resizeObserver.observe(byId("#migrationChartScroll")); }
     renderWindowControls();
-    if (count && !wasHidden && (autoShow || params.get("focus") === "migration-path")) {
+    if (refreshing && wasGenerated && records.length) {
+      model.generated = true;
+      panel.hidden = false;
+      byId("#migrationGenerateButton").hidden = true;
+      if (detailWasOpen && selected) {
+        renderDetail(selected);
+        detail.hidden = false;
+      }
+      draw();
+    } else if (count && !wasHidden && (autoShow || params.get("focus") === "migration-path")) {
       globalObject.requestAnimationFrame(() => {
-        if (model.symbol === symbol) show({ preserveViewport: true, scroll: !autoShow });
+        if (model.symbol === symbol) show({ preserveViewport: true, scroll: !autoShow, selectLatest: !refreshing });
       });
     }
-    if (chartOnly) globalObject.edgeDocking?.trackDockedWindow?.("migration-path");
+    if (chartOnly && !refreshing) globalObject.edgeDocking?.trackDockedWindow?.("migration-path");
   }
 
   function showInvestigationSelection(event, reveal = true) {
@@ -573,7 +586,7 @@
     if (model.generated) draw();
   }
 
-  const exported = { mssGeometry, sequenceWindow, showInvestigationSelection, canHidePath, clampWindowStart, collisionAwareIndices, labelPriority, placeStateLabels, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
+  const exported = { mssGeometry, sequenceWindow, showInvestigationSelection, activeInvestigation: () => model.activeMss, canHidePath, clampWindowStart, collisionAwareIndices, labelPriority, placeStateLabels, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
   globalObject.edgeMigrationPath = exported;
   if (typeof module === "object" && module.exports) module.exports = exported;
 }(globalThis));

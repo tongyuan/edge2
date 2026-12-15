@@ -297,7 +297,7 @@
     const structureTiles = element("div", "radar3-structure-tiles");
     for (const category of Object.keys(breadthLabels)) structureTiles.append(breadthButton(category, stats, options));
     evolution.append(structureTiles);
-    if (options.breadthAsOf) evolution.append(element("small", "radar3-coverage", `As of ${time(options.breadthAsOf)}`));
+    if (options.separateBreadthAsOf && options.breadthAsOf) evolution.append(element("small", "radar3-coverage", `As of ${time(options.breadthAsOf)}`));
     opportunities.append(element("h2", "", "Opportunities (Now)"));
     const routeTiles = element("div", "radar3-route-tiles");
     const data = options.opportunities;
@@ -914,6 +914,10 @@
     const stats = breadthTotals(options.breadth, groupId);
     const rows = breadthRows(options.breadth, category, groupId);
     heading.textContent = `${group ? `${group.name} · ` : ""}Structure Breadth · ${category} (${options.window})`;
+    if (!stats) {
+      content.append(ui.status("unavailable", "Evidence for this historical selection is unavailable."));
+      return;
+    }
     content.append(element("p", "radar3-drawer-summary",
       `${rows.length}/${stats.member_count} ${group ? "group members" : "unique symbols"} (${stats.percentages[category]}%) · Confirmed ${breadthLabels[category]}`),
       element("p", "radar3-muted", `Period · ${time(options.breadth.comparison_at)} to ${time(options.breadthAsOf)}`),
@@ -1056,12 +1060,12 @@
     const { drawer } = options;
     if (!drawer) return null;
     const group = overview.groups.find((item) => String(item.id) === drawer.groupId);
-    if ((drawer.groupId && !group)
+    if ((drawer.groupId && !group && !options.historicalBreadth)
       || (drawer.type === "tracker" && drawer.category !== "SD" && !(drawer.symbol
         ? trackerRows(overview, drawer.category, drawer.groupId).some((item) => item.symbol === drawer.symbol)
         : trackerCount(overview, drawer.category, drawer.groupId) > 0))
       || (drawer.type === "breadth" && (!Object.hasOwn(breadthLabels, drawer.category)
-        || !(breadthTotals(options.breadth, drawer.groupId)?.counts[drawer.category] > 0)))
+        || (!options.historicalBreadth && !(breadthTotals(options.breadth, drawer.groupId)?.counts[drawer.category] > 0))))
       || (drawer.type === "coverage" && !options.opportunities?.reconciliation?.length)
       || (drawer.type === "location-flow" && !group?.location_flow)
       || (["unique", "group"].includes(drawer.type) && !opportunityRows(options.opportunities, drawer.route, drawer.groupId).length)) return null;
@@ -1107,8 +1111,12 @@
 
   function render(overview, options) {
     if (!overview) return { main: ui.status("loading", "Loading Group Radar…"), drawer: null };
-    const filter = activeFilter(overview, options.filter, options.opportunities);
-    const filtered = filteredGroups(options.groups, overview, filter, options.opportunities);
+    const availableFilter = activeFilter(overview, options.filter, options.opportunities);
+    const filterUnavailable = options.preserveFilter && availableFilter === "all"
+      && (directions.some((direction) => options.filter === `route:${direction}`)
+        || categories.some((category) => options.filter === `event:${category}`));
+    const filter = filterUnavailable ? options.filter : availableFilter;
+    const filtered = filterUnavailable ? [] : filteredGroups(options.groups, overview, filter, options.opportunities);
     globalObject.document.querySelector("#groupRadarSummary").replaceChildren(summaryPanels(overview, options, filter));
     configureFilter(overview, options, filter);
     const main = element("section", "radar3-results");
@@ -1124,7 +1132,7 @@
       applySearch();
       search.focus();
     };
-    const renderResults = () => {
+    const renderResults = (keepExpanded = false) => {
       const matching = searchedGroups(filtered, options.savedGroups, search.value);
       const searching = Boolean(search.value.trim());
       clear.hidden = !search.value;
@@ -1135,25 +1143,33 @@
           "Migration Structure", "Structure Breadth", "Opportunity Breadth", `Tracker Events (${options.window})`, "View"],
         tableRows(overview, matching, options), "radar3-results-table"));
       } else {
-        const message = searching ? "No groups match your search." : overview.groups.length
+        const message = filterUnavailable ? "Evidence for the active filter is unavailable."
+          : searching ? "No groups match your search." : overview.groups.length
           ? "No groups match this filter." : "No saved groups. Create a group to begin.";
         const empty = ui.status("empty", message, "panel radar3-empty");
         if (searching) empty.append(button("Clear search", "quiet-button", clearSearch));
         results.replaceChildren(empty);
+      }
+      if (keepExpanded && !matching.some((group) => String(group.id) === options.expandedGroup)) {
+        const group = options.groups.find((item) => String(item.id) === options.expandedGroup);
+        if (group) results.append(element("p", "radar3-filter-summary", "Expanded group is outside the current filter or search."),
+          memberWorkspace(overview, options, group));
       }
     };
     const applySearch = () => {
       options.onSearch(search.value);
       renderResults();
     };
-    search.value = options.search || "";
+    if (!options.keepSearch) search.value = options.search || "";
     search.oninput = applySearch;
     clear.onclick = clearSearch;
-    renderResults();
+    renderResults(options.keepExpanded);
     main.append(results);
     if (filterSummary) main.append(filterSummary);
     main.append(legend());
-    return { main, drawer: renderDrawer(overview, options) };
+    return { main, drawer: options.existingDrawer || renderDrawer(options.drawerOverview || overview, {
+      ...options, ...options.drawerEvidence,
+    }) };
   }
 
   const api = { unifiedReadout, groupOpportunity, opportunityRows, verifiedCoverage, coverageText, trackerCount, trackerRows,

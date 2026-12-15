@@ -18,7 +18,7 @@
 .radar3-active .radar-title-block h1 { font-size: clamp(1.5rem, 2.25vw, 2rem); }
 .radar3-active .radar-title-block > span:empty { display: none; }
 .radar3-active .radar-header-actions .location-window-selector { min-width: 185px; }
-.radar3-active .radar-as-of { background: transparent; border-color: transparent; }
+
 .radar3-active .radar-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 14px 0; }
 .radar3-active .radar-toolbar-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-right: auto; }
 .radar3-active .radar-toolbar-title > strong { font-size: 1rem; }
@@ -138,7 +138,6 @@
   .radar3-drawer .radar3-table-wrap tr + tr { border-top: 1px solid var(--radar-line); }
   .radar3-drawer .radar3-table-wrap td { display: grid; grid-template-columns: 38% minmax(0, 1fr); gap: 8px; border: 0; padding: 4px 0; }
   .radar3-drawer td::before { content: attr(data-label); color: var(--radar-muted); font-size: .68rem; }
-  .radar3-active .radar-as-of { padding-inline: 0; }
   .radar3-active .radar3-mark { display: none; }
 }
 

@@ -108,27 +108,98 @@
     }
   }
 
-  async function loadShellHealth(documentRef, fetchImpl) {
-    const sidebarHealth = documentRef.querySelector("#healthState");
-    const headerHealth = documentRef.querySelector("#headerHealth");
-    try {
-      const response = await fetchImpl("/health", { cache: "no-store" });
-      const healthy = response.ok;
-      if (sidebarHealth) {
-        sidebarHealth.textContent = healthy ? "System healthy" : "System degraded";
-        sidebarHealth.className = `health-dot ${healthy ? "healthy" : "unhealthy"}`;
-      }
-      if (headerHealth) {
-        headerHealth.textContent = healthy ? "● System healthy" : "● System degraded";
-        headerHealth.style.color = healthy ? "var(--accent)" : "var(--red)";
-      }
-    } catch {
-      if (sidebarHealth) {
-        sidebarHealth.textContent = "System unavailable";
-        sidebarHealth.className = "health-dot unhealthy";
-      }
-      if (headerHealth) headerHealth.textContent = "● System unavailable";
+  const healthLabels = {
+    checking: "Checking system",
+    healthy: "System healthy",
+    stale: "Intelligence stale",
+    degraded: "System degraded",
+    unavailable: "System unavailable",
+  };
+
+  function infrastructureState(response, payload) {
+    if (response.status === 503 || ["unhealthy", "unavailable"].includes(payload?.status)) return "unavailable";
+    if (!response.ok || payload?.status !== "ok" || (payload.cel && payload.cel.status !== "ready")) return "degraded";
+    return "healthy";
+  }
+
+  function consolidatedState(infrastructure, intelligence) {
+    return infrastructure === "healthy" && intelligence?.state === "stale" ? "stale" : infrastructure;
+  }
+
+  let updateIntelligence = () => {};
+  function mountHealth(documentRef, fetchImpl) {
+    const sidebar = documentRef.querySelector("#healthState");
+    const header = documentRef.querySelector("#headerHealth");
+    const details = documentRef.querySelector("#headerHealthDetails");
+    const control = header?.parentElement;
+    let infrastructure = "checking";
+    let intelligence;
+    let lines = [];
+    let request;
+    let lastCheck = 0;
+    let pinned = false;
+
+    function reveal(open) {
+      if (!header || !details) return;
+      details.hidden = !open;
+      header.setAttribute("aria-expanded", String(open));
     }
+
+    function render() {
+      const status = consolidatedState(infrastructure, intelligence);
+      if (sidebar) {
+        sidebar.textContent = healthLabels[status];
+        sidebar.dataset.state = status;
+      }
+      if (header) {
+        header.textContent = `● ${healthLabels[status]}`;
+        header.dataset.state = status;
+      }
+      if (details) {
+        const content = [`Infrastructure health: ${healthLabels[infrastructure]}`];
+        if (intelligence) content.push(`Intelligence freshness: ${intelligence.text}`, ...(lines.length ? lines : [
+          "Last successful intelligence evaluation: Unavailable",
+          "Latest tracked observation received: Unavailable",
+          "Latest CEL publication: Unavailable",
+          "CEL captures pending: Unavailable",
+        ]));
+        details.textContent = content.join("\n");
+      }
+    }
+
+    async function check() {
+      if (request || !fetchImpl) return;
+      lastCheck = Date.now();
+      request = fetchImpl("/health", { cache: "no-store" });
+      try {
+        const response = await request;
+        infrastructure = infrastructureState(response, await response.json().catch(() => null));
+      } catch {
+        // A client network interruption does not verify a new infrastructure failure.
+        if (infrastructure === "checking" || !intelligence) infrastructure = "unavailable";
+      } finally {
+        request = null;
+        render();
+      }
+    }
+
+    control?.addEventListener("pointerenter", (event) => { if (event.pointerType === "mouse") reveal(true); });
+    control?.addEventListener("pointerleave", () => { if (!pinned) reveal(false); });
+    header?.addEventListener("click", () => { pinned = !pinned; reveal(pinned); });
+    documentRef.addEventListener?.("click", (event) => {
+      if (control && !control.contains(event.target)) { pinned = false; reveal(false); }
+    });
+    documentRef.addEventListener?.("keydown", (event) => {
+      if (event.key === "Escape") { pinned = false; reveal(false); }
+    });
+    updateIntelligence = (next, metadata = [], settled = false) => {
+      const checkAgain = settled || (next?.state === "stale" && intelligence?.state !== "stale");
+      intelligence = next;
+      lines = metadata;
+      render();
+      if (checkAgain && Date.now() - lastCheck >= 15_000 && globalObject.navigator?.onLine !== false) void check();
+    };
+    void check();
   }
 
   function mountMrzShell({
@@ -163,7 +234,7 @@
     documentRef.addEventListener?.("keydown", (event) => {
       if (event.key === "Escape") setMobileNavigationOpen(documentRef, false);
     });
-    if (fetchImpl) loadShellHealth(documentRef, fetchImpl);
+    mountHealth(documentRef, fetchImpl);
     return { activeRoute, collapsed };
   }
 
@@ -172,6 +243,8 @@
     SIDEBAR_STORAGE_KEY,
     applyCollapsedState,
     mountMrzShell,
+    infrastructureState, consolidatedState,
+    setIntelligenceHealth: (...args) => updateIntelligence(...args),
     navigationMarkup,
     navigationIcon,
     readCollapsedPreference,

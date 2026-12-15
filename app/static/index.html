@@ -9,8 +9,8 @@
     <link rel="manifest" href="/manifest.webmanifest?v=edge-intel-radar-20261110" />
     <link rel="icon" href="/static/edge-intel-radar-icon-192.png" type="image/png" />
     <link rel="apple-touch-icon" href="/static/edge-intel-radar-icon-180.png" />
-    <link rel="stylesheet" href="/static/workspace.css?v=stdev-4" />
-    <link rel="stylesheet" href="/static/group-radar.css?v=stage7-1" />
+    <link rel="stylesheet" href="/static/workspace.css?v=stage8c-health-1" />
+    <link rel="stylesheet" href="/static/group-radar.css?v=stage8c-health-1" />
     <link rel="stylesheet" href="/static/opportunity-map.css?v=stdev-3c" />
     <link rel="stylesheet" href="/static/dock-workspace.css?v=stage2-1" />
     <link rel="stylesheet" href="/static/symbol-workspace.css?v=stage5a-2" />
@@ -23,7 +23,7 @@
         <header class="workspace-header">
           <button class="mobile-nav-button" id="mobileNavButton" type="button" aria-label="Open EDGE Intel navigation" aria-controls="mrzWorkspaceSidebar" aria-expanded="false">☰</button>
           <div class="compact-identity"><strong>EDGE Intel</strong><span>Operator workspace</span></div>
-          <div class="workspace-header-actions"><span class="header-health" id="headerHealth">● Checking system</span><button class="quiet-button" id="notificationInboxButton" type="button" aria-haspopup="dialog" aria-controls="notificationInboxDialog"><span aria-hidden="true">✉</span> Inbox <span class="notification-unread-badge" id="notificationUnreadBadge" hidden>(0)</span></button></div>
+          <div class="workspace-header-actions"><div class="header-health-wrap"><button class="header-health" id="headerHealth" type="button" aria-expanded="false" aria-controls="headerHealthDetails">● Checking system</button><div id="headerHealthDetails" class="header-health-details" hidden></div></div><button class="quiet-button" id="notificationInboxButton" type="button" aria-haspopup="dialog" aria-controls="notificationInboxDialog"><span aria-hidden="true">✉</span> Inbox <span class="notification-unread-badge" id="notificationUnreadBadge" hidden>(0)</span></button></div>
         </header>
         <div class="route-status" id="workspaceStatus" role="status">Loading canonical EDGE state…</div>
 
@@ -37,7 +37,7 @@
         <section class="route-panel group-evidence-route" data-route-panel="watchlists" hidden>
           <header class="radar-page-header">
             <div class="radar-page-identity"><button class="back-button radar-group-back" id="groupEvidenceBack" type="button" hidden>← Back to Groups</button><img class="radar3-mark" src="/static/edge-intel-radar-icon-192.png" alt="" width="42" height="42" /><div class="radar-title-block"><p id="groupRadarBreadcrumb">EDGE Intel / Group Radar</p><h1 id="groupEvidenceTitle" tabindex="-1">Opportunity Discovery</h1><span id="groupEvidenceScope"></span></div></div>
-            <div class="radar-header-actions"><div class="location-window-selector" role="group" aria-label="Group activity window"><button type="button" data-group-window="24H" aria-pressed="true">24H</button><button type="button" data-group-window="5D" aria-pressed="false">5D</button><button type="button" data-group-window="20D" aria-pressed="false">20D</button></div><button class="quiet-button radar-group-edit" id="groupEvidenceEdit" type="button" hidden>Edit Group</button><div class="radar-as-of"><span>AS OF</span><strong id="groupEvidenceAsOf">—</strong></div></div>
+            <div class="radar-header-actions"><div class="location-window-selector" role="group" aria-label="Group activity window"><button type="button" data-group-window="24H" aria-pressed="true">24H</button><button type="button" data-group-window="5D" aria-pressed="false">5D</button><button type="button" data-group-window="20D" aria-pressed="false">20D</button></div><button class="quiet-button radar-group-edit" id="groupEvidenceEdit" type="button" hidden>Edit Group</button></div>
           </header>
           <section id="groupRadarSummary" aria-label="Group Radar summaries" hidden></section>
           <div class="radar-toolbar"><div class="radar-toolbar-title"><strong id="groupEvidenceGroupCount" aria-live="polite">Groups</strong><label class="radar3-filter">Active filter <select id="groupRadarFilter"><option value="all">All Groups</option></select></label>
@@ -166,6 +166,6 @@
     <script src="/static/zone-mapping.js?v=stage6a-2" defer></script>
     <script src="/static/stdev-view.js?v=stdev-3ab" defer></script>
     <script src="/static/symbol-investigation.js?v=stage6a-2" defer></script>
-    <script src="/static/mrz-shell.js?v=stage5b-2" defer></script><script src="/static/operator-time.js?v=stage5b-2" defer></script><script src="/static/workspace-derivations.js?v=stage2-1" defer></script><script src="/static/chart-viewport.js?v=stage3a-1" defer></script><script src="/static/docking.js?v=stage8a-2" defer></script><script src="/static/opportunity-map.js?v=stage8a-2" defer></script><script src="/static/opportunity-comparison.js?v=stage2-1" defer></script><script src="/static/group-radar.js?v=stage7-1" defer></script><script src="/static/group-evidence.js?v=stage7-1" defer></script><script src="/static/notifications.js?v=stdev-4" defer></script><script src="/static/migration-path.js?v=stage8a-2" defer></script><script src="/static/workspace.js?v=stage8a-2" defer></script>
+    <script src="/static/mrz-shell.js?v=stage8c-health-1" defer></script><script src="/static/operator-time.js?v=stage5b-2" defer></script><script src="/static/workspace-derivations.js?v=stage2-1" defer></script><script src="/static/chart-viewport.js?v=stage3a-1" defer></script><script src="/static/docking.js?v=stage8a-2" defer></script><script src="/static/opportunity-map.js?v=stage8c-health-1" defer></script><script src="/static/opportunity-comparison.js?v=stage2-1" defer></script><script src="/static/group-radar.js?v=stage8c-health-1" defer></script><script src="/static/radar-refresh.js?v=stage8c-health-1" defer></script><script src="/static/group-evidence.js?v=stage8c-health-1" defer></script><script src="/static/notifications.js?v=stdev-4" defer></script><script src="/static/migration-path.js?v=stage8c-1" defer></script><script src="/static/workspace.js?v=stage8c-health-1" defer></script>
   </body>
 </html>

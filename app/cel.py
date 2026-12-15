@@ -469,9 +469,9 @@ class CanonicalEvidenceLedger:
             )
             return tuple(row["evidence_id"] for row in cursor.fetchall())
 
-    def native_mrz_references(self, checkpoint: Checkpoint, instrument_id: str) -> dict[str, str]:
+    def native_mrz_references(self, checkpoint: Checkpoint, instrument_id: str, *, cursor=None) -> dict[str, str]:
         """Expose unambiguous native aliases already published for this instrument."""
-        with self._read() as cursor:
+        with (self._read() if cursor is None else nullcontext(cursor)) as cursor:
             cursor.execute(
                 """SELECT native_key, min(a.evidence_id::text) AS evidence_id
                    FROM cel_source_alias a

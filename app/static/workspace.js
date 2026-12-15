@@ -714,6 +714,7 @@
     const panel = $("#symbolDetail");
     const context = new URLSearchParams(globalObject.location.search);
     const chartOnly = context.get("chart_only") === "1";
+    const live = !context.get("checkpoint") && !context.get("as_known_at");
     configureSymbolHeader(context, symbol);
     document.body.classList.remove("opportunity-map-maximized");
     panel.hidden = true;
@@ -747,6 +748,37 @@
     const pinned = (checkpoint, legacy) => checkpoint ? `?${new URLSearchParams({ checkpoint })}`
       : legacy ? `?${new URLSearchParams({ as_known_at: legacy })}` : "";
     try {
+      if (chartOnly && live) {
+        const eventId = context.get("event");
+        let selectedMss;
+        return globalObject.edgeRadarRefresh.watch({
+          scope: () => symbol, signal: request.signal,
+          load: (signal) => globalObject.edgeRadarRefresh.symbolSnapshot(symbol, signal),
+          apply(payload, refreshing) {
+            const { detail, history, intelligence, unified, sealed_history, opportunity } = payload;
+            if (unified?.migration_regime) {
+              intelligence.migration_regime = unified.migration_regime;
+              intelligence.migration_structure = unified.migration_regime.category;
+              intelligence.migration_structure_label = unified.migration_regime.label;
+            }
+            detail.structural_intelligence = intelligence;
+            const model = api.create(detail, history, opportunity, sealed_history, unified);
+            if (refreshing && !globalObject.edgeMigrationPath.activeInvestigation()) selectedMss = null;
+            selectedMss = model.mss.find((event) => event.canonical_event_id === (refreshing ? selectedMss?.canonical_event_id : eventId))
+              || selectedMss;
+            panel.hidden = false;
+            status.hidden = true;
+            renderSymbolHistory(history, symbol, { intelligence, refreshing, autoShow: true });
+            if (selectedMss) globalObject.edgeMigrationPath.showInvestigationSelection(selectedMss, false);
+          },
+          onError(error) {
+            panel.hidden = false;
+            status.hidden = false;
+            $("#migrationPathPanel").hidden = false;
+            status.textContent = error.message;
+          },
+        });
+      }
       if (chartOnly) {
         const checkpoint = context.get("checkpoint");
         const legacy = context.get("as_known_at");
@@ -777,23 +809,28 @@
       let selectState;
       const selectMigration = (record) => selectState?.({ canonical_event_id: record.event_key });
       const load = async (signal) => {
-        const listing = current || initialCheckpoint === "latest"
-          ? await get(`${path}/evidence-checkpoints${current ? "" : "?checkpoint=latest"}`, signal, current) : null;
-        const checkpoint = initialCheckpoint === "latest" ? listing?.selected : initialCheckpoint;
-        if (initialCheckpoint === "latest" && !checkpoint) throw new Error("The selected evidence checkpoint is unavailable.");
         const legacyTime = explicitTime || null;
-        const detail = await get(`${mapPath}${pinned(checkpoint, legacyTime)}`, signal);
-        const boundary = checkpoint ? null : detail.as_known_at || legacyTime;
-        if (!checkpoint && !boundary) throw new Error("The native evidence cutoff is unavailable.");
-        const suffix = pinned(checkpoint, boundary);
-        const seal = checkpoint || (current ? listing?.selected : null);
-        const [history, intelligence, opportunity, sealedHistory, unifiedMss] = await Promise.all([
-          get(`${path}/history${suffix}`, signal),
-          get(`${path}/structural-intelligence${suffix}`, signal),
-          seal ? get(`${path}/opportunity-evidence${pinned(seal)}`, signal, true) : null,
-          current && seal ? get(`${path}/history${pinned(seal)}&native_references=true`, signal, true) : null,
-          current ? get(mssPath, signal, true) : null,
-        ]);
+        let detail, history, intelligence, opportunity, sealedHistory, unifiedMss, checkpoint, seal, freshness;
+        if (current) {
+          const snapshot = await globalObject.edgeRadarRefresh.symbolSnapshot(symbol, signal);
+          ({ detail, history, intelligence, opportunity, sealed_history: sealedHistory, unified: unifiedMss, freshness } = snapshot);
+          seal = freshness.cel.checkpoint;
+        } else {
+          const listing = initialCheckpoint === "latest"
+            ? await get(`${path}/evidence-checkpoints?checkpoint=latest`, signal) : null;
+          checkpoint = initialCheckpoint === "latest" ? listing?.selected : initialCheckpoint;
+          if (initialCheckpoint === "latest" && !checkpoint) throw new Error("The selected evidence checkpoint is unavailable.");
+          detail = await get(`${mapPath}${pinned(checkpoint, legacyTime)}`, signal);
+          const boundary = checkpoint ? null : detail.as_known_at || legacyTime;
+          if (!checkpoint && !boundary) throw new Error("The native evidence cutoff is unavailable.");
+          const suffix = pinned(checkpoint, boundary);
+          seal = checkpoint;
+          [history, intelligence, opportunity] = await Promise.all([
+            get(`${path}/history${suffix}`, signal),
+            get(`${path}/structural-intelligence${suffix}`, signal),
+            seal ? get(`${path}/opportunity-evidence${pinned(seal)}`, signal, true) : null,
+          ]);
+        }
         requireScope(checkpoint, [detail, history, intelligence]);
         const evidenceInstrument = history.evidence_snapshot?.instrument_id || sealedHistory?.evidence_snapshot?.instrument_id;
         const scopedOpportunity = opportunity?.checkpoint === seal
@@ -840,7 +877,7 @@
         if (signal.aborted || request.signal.aborted) throw new DOMException("Superseded evidence request", "AbortError");
         return { detail, history, model, intelligence, opportunity: scopedOpportunity, symbolContext, requested,
           scope: checkpoint || legacyTime || "current", currentMss, checkpoint, legacyTime,
-          exportDetail, aliases: sealedHistory?.native_mrz_references, instrument: evidenceInstrument };
+          exportDetail, aliases: sealedHistory?.native_mrz_references, instrument: evidenceInstrument, freshness };
       };
 
       const zones = globalObject.edgeZoneMapping;
@@ -854,6 +891,8 @@
       const depth = Number(context.get("map_stdev_depth"));
       await map.renderInvestigation(target, {
         unified, mappingActions: mappingActions.element, signal: request.signal, groupId: originatingSymbolGroup(context)?.id, window: context.get("window"),
+        freshness: current ? { publishHealth: true, scope: () => symbol,
+          onError: (error) => { status.hidden = false; status.textContent = error.message; } } : null,
         restoreMigrationViewport: context.has("migration_start") && Number(context.get("migration_size")) > 0,
         initialViewport: minimum > 0 && maximum > minimum ? { minimum, maximum } : null,
         initialStdev: { enabled: context.get("map_stdev") === "1",
@@ -863,7 +902,7 @@
         onRangeChange: (days) => ui.visit(ui.updatePath(ui.currentPath(), { map_range: days }), { replace: true }),
         investigation: {
           load,
-          render(frame, select) {
+          render(frame, select, refreshing) {
             selectState = select;
             const ticker = zones.tickerIdentity(symbol, frame.exportDetail);
             mappingActions.setContext(frame.exportDetail, frame.scope !== "current");
@@ -889,7 +928,7 @@
             panel.hidden = false;
             status.hidden = true;
             renderSymbolHistory(frame.history, symbol, { intelligence: frame.intelligence, legacyTime: frame.legacyTime,
-              onSelection: selectMigration, autoShow: true });
+              onSelection: selectMigration, autoShow: true, refreshing });
           },
           selectedMapping(frame, event) {
             if (event?.category === "STDEV") return null;

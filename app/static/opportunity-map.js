@@ -225,6 +225,30 @@
       : base;
   }
 
+  function refreshOpportunityViewport(previous, next, viewport, rangeDays) {
+    const base = createOpportunityViewport(next, rangeDays);
+    const priorBase = createOpportunityViewport(previous, rangeDays);
+    if (!viewport || (viewport.minimum === priorBase.minimum && viewport.maximum === priorBase.maximum)) return base;
+    return { ...base, minimum: viewport.minimum, maximum: viewport.maximum,
+      extentMinimum: Math.min(base.extentMinimum, viewport.minimum),
+      extentMaximum: Math.max(base.extentMaximum, viewport.maximum),
+      baseSpan: Math.max(base.baseSpan, viewport.maximum - viewport.minimum) };
+  }
+
+  function retainSelection(prior, updated) {
+    if (!prior) return null;
+    const identity = ["evidence_id", "version_id", "effective_at", "known_at", "price", "lower_bound", "upper_bound"];
+    const proofVersion = (event) => event?.exportProof?.trigger_evidence?.version_id;
+    if (updated && proofVersion(prior) === proofVersion(updated)
+      && identity.every((key) => (prior[key] ?? null) === (updated[key] ?? null))) return updated;
+    return { ...prior, retainedEvidence: true,
+      ...(prior.category === "MSS" && {
+        support: updated?.support, lifecycle: updated?.lifecycle, currentLifecycle: Boolean(updated?.currentLifecycle),
+        opportunity_status: updated?.opportunity_status,
+      }),
+    };
+  }
+
   function comparisonTimeBounds(details, rangeDays) {
     const all = (details || []).flatMap((detail) => {
       const values = [];
@@ -676,7 +700,7 @@
     return body;
   }
 
-  function renderTimeline(detail, onSelect, expanded = false, mode = "all", unified = false, scopedRows = null) {
+  function renderTimeline(detail, onSelect, expanded = false, mode = "all", unified = false, scopedRows = null, selectedId = null) {
     const wrap = node("div", "opportunity-timeline-wrap");
     wrap.classList.toggle("expanded", expanded);
     const table = node("table", "opportunity-timeline-table");
@@ -685,7 +709,8 @@
       ? "<tr><th>Occurred at (UTC−4)</th><th>Category</th><th>Event</th><th>Price / bounds</th><th>Details</th></tr>"
       : "<tr><th>Observed / known</th><th>Tracker</th><th>Event</th><th>Price / structural zone</th><th>Evidence details</th></tr>";
     const rows = scopedRows || timelineRowsForMode(detail, mode);
-    const visibleRows = expanded ? rows : rows.slice(0, 8);
+    const selectedIndex = selectedId ? rows.findIndex((row) => eventIdentity(row) === selectedId) : -1;
+    const visibleRows = expanded ? rows : selectedIndex >= 8 ? [...rows.slice(0, 7), rows[selectedIndex]] : rows.slice(0, 8);
     table.append(head, timelineBody(visibleRows, onSelect, unified)); wrap.append(table); return wrap;
   }
 
@@ -843,9 +868,9 @@
         ...item, category: state.event_type === "MRZ_ACTIVATED" ? "ACT" : "MRZ",
         effective_at: state.observed_at, price: state.midpoint, lower_bound: state.lower, upper_bound: state.upper,
       } : item;
-      const zone = scope && item?.category !== "MSS" ? zones.selectedZone(scope, zoneEvent) : null;
+      const zone = scope && !item?.retainedEvidence && item?.category !== "MSS" ? zones.selectedZone(scope, zoneEvent) : null;
       let copySelected;
-      if (scope && item?.category === "MSS") {
+      if (scope && !item?.retainedEvidence && item?.category === "MSS") {
         const get = async (url) => {
           const response = await globalObject.fetch(url, { cache: "no-store", signal: options.signal });
           if (!response.ok) throw new Error("The selected evidence is unavailable.");
@@ -862,6 +887,8 @@
       } else {
         renderEventDetails(details, item, { copySelected });
       }
+      if (item?.retainedEvidence) details.append(node("p", "investigation-limitation",
+        "Selected evidence retained from the earlier evaluation."));
       if (!options.docked && item && ui) details.append(renderCanonicalEvidenceLink(detail, { ...options, selectedEvidence: item, label: "Open Canonical Evidence" }));
     };
     if (!detail.investigation) renderSelected(previouslySelected);
@@ -997,7 +1024,17 @@
       redraw();
     };
     globalObject.requestAnimationFrame(redraw);
-    return { mapPanel, selectEvidence, redraw, revealSelection };
+    function update(next) {
+      componentState.viewport = refreshOpportunityViewport(detail, next, componentState.viewport, componentState.rangeDays);
+      detail = next;
+      if (options.docked) {
+        componentState.mapping?.setContext(detail, Boolean(checkpointOf(detail)));
+        const retained = retainSelection(dockSelection, focusedEvent(detail, componentState));
+        renderSelected(retained);
+      }
+      redraw();
+    }
+    return { mapPanel, selectEvidence, redraw, revealSelection, update };
   }
 
   function evidenceLabel(value, fallback = "Unavailable") {
@@ -1260,6 +1297,18 @@
     const heading = node("header", "group-evolution-heading");
     const title = node("div", ""); title.append(node("h2", "", "Group Evolution"), node("p", "", `Location Flow · Migration Structure · Structural Developments · ${report.window?.key || "Selected window"}`));
     heading.append(title, node("span", "group-evolution-basis", "Canonical evidence")); section.append(heading);
+    if (Object.hasOwn(options, "breadth")) {
+      const breadth = options.breadth;
+      const opportunities = globalObject.edgeGroupRadar?.groupOpportunity(options.opportunities, report.group.id);
+      const coverage = globalObject.edgeGroupRadar?.verifiedCoverage(opportunities?.coverage);
+      const summary = node("div", "group-evolution-help");
+      summary.append(node("p", "", breadth?.evaluated
+        ? `Structure Breadth · ${["HH", "HL", "LH", "LL"].map((key) => `${key} ${breadth.counts[key]}`).join(" · ")}`
+        : "Structure Breadth · Unavailable"),
+      node("p", "", coverage ? `Opportunities Now · BUY ${opportunities.opportunity_counts.BUY} · SELL ${opportunities.opportunity_counts.SELL}`
+        : "Opportunities Now · Unavailable"));
+      section.append(summary);
+    }
     const grid = node("div", "group-evolution-grid");
 
     const flow = report.location_flow || {};
@@ -1269,7 +1318,8 @@
     const movement = node("section", "group-flow-movement");
     const movementHead = node("div", "group-flow-head"); movementHead.append(node("strong", "", "Movement (Start → Current)"), node("strong", "", "Symbols")); movement.append(movementHead);
     const pathList = node("div", "group-flow-paths");
-    const flowInspector = node("div", "group-flow-inspector"); flowInspector.hidden = true;
+    const flowInspector = options.flowInspector || node("div", "group-flow-inspector");
+    if (!options.flowInspector) flowInspector.hidden = true;
     const groupQuery = new URLSearchParams(globalObject.location?.search || "");
     (flow.paths || []).forEach((path) => {
       const button = node("button", `group-flow-path ${path.direction || ""}`, ""); button.type = "button";
@@ -1288,7 +1338,7 @@
         ui.visit(ui.updatePath(ui.currentPath(), { flow: key }), { replace: true });
         showContributors();
       });
-      if (groupQuery.get("flow") === key) showContributors();
+      if (!options.flowInspector && groupQuery.get("flow") === key) showContributors();
       pathList.append(button);
     });
     if (!Array.isArray(flow.paths)) pathList.append(ui.status("unavailable", "Location flow unavailable.", "opportunity-empty"));
@@ -1356,7 +1406,8 @@
       .filter((item) => nearMissEpisodeKeys.has(String(item.episode_key)))
       .sort((left, right) => parseTime(right.candidate_timestamp || right.started_at) - parseTime(left.candidate_timestamp || left.started_at));
     const developments = intelligence.developments || [];
-    const trackerDetail = node("section", "migration-direction-detail tracker-event-detail"); trackerDetail.hidden = true; trackerDetail.id = `trackerEventDetail-${report.group?.id || "group"}`;
+    const trackerDetail = options.trackerDetail || node("section", "migration-direction-detail tracker-event-detail");
+    if (!options.trackerDetail) trackerDetail.hidden = true; trackerDetail.id = `trackerEventDetail-${report.group?.id || "group"}`;
     const trackerButtons = [];
     const symbolWorkspaceHref = (symbol, event, eventKind) => {
       const group = String(report.group?.id || "all");
@@ -1459,6 +1510,12 @@
       button.querySelector("strong").textContent = "Unavailable";
     });
     eventActivity.append(activityIntro, activityMetrics);
+    if (Object.hasOwn(options, "opportunities")) {
+      const stdev = report.radar_stdev?.groups?.[report.group.id]?.count;
+      const mss = options.opportunities?.tracker?.groups?.[report.group.id];
+      eventActivity.append(node("p", "group-evolution-help",
+        `STDEV ${stdev ?? "Unavailable"} · MSS ${mss ?? "Unavailable"}`));
+    }
 
     const isAccumulationCandidate = (item) => item.migration_structure === "transitional"
       && String(item.route_hypothesis || "").startsWith("BTD_SUPPORTIVE")
@@ -1516,14 +1573,14 @@
     section.append(middleRow, trackerDetail);
     const kind = groupQuery.get("tracker");
     const direction = groupQuery.get("tracker_direction");
-    if (["near", "activation", "migration", "development"].includes(kind) && trackerAvailable(kind)) {
+    if (!options.trackerDetail && ["near", "activation", "migration", "development"].includes(kind) && trackerAvailable(kind)) {
       renderTrackerDetail(kind, ["higher", "lower", "unchanged", "unknown"].includes(direction) ? direction : "all");
     }
 
     const memberWrap = node("div", "group-transition-table-wrap group-structural-overview");
     memberWrap.append(node("h3", "", "Group Members — Structural Overview"));
     const memberTable = node("table", "group-transition-table"); const memberHead = node("thead", ""); memberHead.innerHTML = "<tr><th>Symbol</th><th>IPDA Location</th><th>Active MRZ (Route)</th><th>Migration Structure</th><th>Route Hypothesis</th><th>Latest Development</th><th>Structure (Recent)</th><th>Opportunity</th><th>View Map</th></tr>"; const memberBody = node("tbody", "");
-    (report.members || []).forEach((item) => {
+    (options.membersView || report.members || []).forEach((item) => {
       const row = node("tr", ""); const activeMrz = item.mrz ? `${price(item.mrz.lower)}–${price(item.mrz.upper)} (${item.route || "—"})` : "Inactive";
       const development = item.latest_structural_development ? `${item.latest_structural_development.type} · ${item.latest_structural_development.maturity}` : "No qualified pivot";
       const view = node("button", "group-transition-open", "View Map →"); view.type = "button"; view.addEventListener("click", () => options.onSelectSymbol?.(item.symbol));
@@ -1533,15 +1590,19 @@
       (sequence.length ? sequence.slice(-4) : ["—", "—", "—"]).forEach((pivot) => sparkline.append(node("i", "", pivot)));
       recent.append(sparkline);
       const hypothesis = String(item.route_hypothesis || item.structural_intelligence?.route_hypothesis || "");
-      const opportunityLabel = hypothesis.startsWith("BTD_SUPPORTIVE")
+      const opportunityLabel = item.opportunity || (hypothesis.startsWith("BTD_SUPPORTIVE")
         ? item.migration_structure === "ascending" ? "Accumulation" : item.migration_structure === "transitional" ? "Accumulation Candidate" : "Monitor"
         : hypothesis.startsWith("STR_SUPPORTIVE")
           ? item.migration_structure === "descending" ? "Distribution" : item.migration_structure === "transitional" ? "Distribution Candidate" : "Monitor"
-          : "Monitor";
+          : "Monitor");
       const opportunity = node("td", ""); opportunity.append(node("span", `opportunity-label ${opportunityLabel.toLowerCase().replaceAll(" ", "-")}`, opportunityLabel));
       row.append(node("td", "", item.symbol), node("td", "", item.location_label || "Unavailable"), node("td", "", activeMrz), node("td", `structure ${item.migration_structure}`, item.structural_intelligence?.migration_structure_label || "Undetermined"), node("td", "", item.route_hypothesis_label || "Unresolved"), node("td", "", development), recent, opportunity, viewCell);
       memberBody.append(row);
     });
+    if (options.membersView && !options.membersView.length) {
+      const row = node("tr", ""); const empty = node("td", "", "No members match the active filter.");
+      empty.colSpan = 9; row.append(empty); memberBody.append(row);
+    }
     memberTable.append(memberHead, memberBody); memberWrap.append(memberTable); section.append(memberWrap);
     target.append(section);
   }
@@ -1600,7 +1661,7 @@
         if (frame.scope !== currentCursor && ["all", "key", "NM"].includes(state.timelineMode)) {
           section.append(node("p", "investigation-limitation", "Near Miss is unavailable at this replay boundary."));
         }
-        const wrap = renderTimeline(frame.detail, state.selectInvestigation, state.timelineExpanded, state.timelineMode, true, rows);
+        const wrap = renderTimeline(frame.detail, state.selectInvestigation, state.timelineExpanded, state.timelineMode, true, rows, state.selectedEventId);
         const table = wrap.querySelector("table");
         const body = table.tBodies[0];
         section.append(wrap);
@@ -1632,7 +1693,7 @@
         }
         if (rows.indexOf(event) >= 8) state.timelineExpanded = true;
       }
-      const mapping = investigation.selectedMapping(frame, event);
+      const mapping = event?.retainedEvidence ? null : investigation.selectedMapping(frame, event);
       shared.render(unified.selected, event, {
         current: frame.model.current, historical: frame.scope !== currentCursor,
         onCurrent: () => updateSelection(frame.model.current, { explicit: true }),
@@ -1640,7 +1701,8 @@
         relatedMss: event?.lifecycle && frame.currentMss?.current_opportunity?.opportunity_id === event.lifecycle.opportunity_id
           ? frame.model.mss.filter((row) => row.lifecycle?.opportunity_id === event.lifecycle.opportunity_id) : [],
         onSelect: state.selectInvestigation,
-        unavailable: unavailable || (event && ((event.category === "MSS" && (!event.stateKey || !event.brokenStateKey || !event.previousStateKey))
+        unavailable: unavailable || (event?.retainedEvidence ? "Selected evidence retained from the earlier evaluation." : null)
+          || (event && ((event.category === "MSS" && (!event.stateKey || !event.brokenStateKey || !event.previousStateKey))
           || (event.stateKey && !frame.model.mrz.find((row) => row.stateKey === event.stateKey)?.zoneAvailable))
           ? "Some related chart evidence is unavailable in this scope." : null),
       });
@@ -1653,22 +1715,40 @@
       if (event) updateSelection(event, { explicit: true });
     };
 
-    frame = await investigation.load(signal);
-    if (signal?.aborted) return;
-    const requested = frame.requested;
-    const selected = requested ? shared.resolve(frame.model, requested)
-      : frame.model.current || frame.model.rows.find((row) => row.category !== "MSS") || null;
-    frame.detail.investigation = { ...frame.model, scope: frame.scope };
-    state.viewport = createOpportunityViewport(frame.detail, state.rangeDays, options.initialViewport);
-    state.selected = selected;
-    state.selectedEventId = selected?.canonical_event_id || null;
-    investigation.render(frame, state.selectInvestigation);
-    target.replaceChildren();
-    map = renderMapComponent(target, frame.detail, state, options);
-    updateSelection(selected, { explicit: Boolean(requested), restoreViewport: Boolean(options.initialViewport),
-      restoreMigrationViewport: options.restoreMigrationViewport,
-      unavailable: requested && !selected ? "The requested event or exact version is unavailable at this boundary." : null });
+    function applyFrame(next, refreshing) {
+      frame = next;
+      const requested = frame.requested;
+      const selected = refreshing ? retainSelection(state.selected, frame.model.rows.find(
+        (row) => row.canonical_event_id === state.selected?.canonical_event_id))
+        : requested ? shared.resolve(frame.model, requested)
+          : frame.model.current || frame.model.rows.find((row) => row.category !== "MSS") || null;
+      frame.detail.investigation = { ...frame.model, scope: frame.scope };
+      const timeline = unified.timeline.querySelector(".opportunity-timeline-table")?.parentElement;
+      const left = timeline?.scrollLeft;
+      const top = timeline?.scrollTop;
+      state.selected = selected;
+      state.selectedEventId = selected?.canonical_event_id || null;
+      investigation.render(frame, state.selectInvestigation, refreshing);
+      if (refreshing) map.update(frame.detail);
+      else {
+        state.viewport = createOpportunityViewport(frame.detail, state.rangeDays, options.initialViewport);
+        target.replaceChildren();
+        map = renderMapComponent(target, frame.detail, state, options);
+      }
+      updateSelection(selected, { explicit: !refreshing && Boolean(requested),
+        restoreViewport: refreshing || Boolean(options.initialViewport),
+        restoreMigrationViewport: refreshing || options.restoreMigrationViewport,
+        unavailable: requested && !selected ? "The requested event or exact version is unavailable at this boundary." : null });
+      if (refreshing && timeline) {
+        unified.timeline.querySelector(".opportunity-timeline-table")?.parentElement?.scrollTo(left, top);
+      }
+    }
     signal?.addEventListener("abort", () => state.resizeObserver?.disconnect(), { once: true });
+    if (options.freshness) return globalObject.edgeRadarRefresh.watch({
+      ...options.freshness, signal, load: investigation.load, apply: applyFrame,
+    });
+    const initial = await investigation.load(signal);
+    if (!signal?.aborted) applyFrame(initial, false);
   }
 
   async function renderSymbol(target, symbol, options = {}) {
@@ -1700,6 +1780,37 @@
       globalObject.clearTimeout(componentState.sliderTimer);
       componentState.resizeObserver?.disconnect();
     }, { once: true });
+    if (options.docked && !checkpoint && !initialTime) {
+      let map;
+      return globalObject.edgeRadarRefresh.watch({
+        scope: () => symbol, signal: options.signal,
+        load: (signal) => globalObject.edgeRadarRefresh.symbolSnapshot(symbol, signal),
+        apply(payload) {
+          const { detail, history, unified, sealed_history, opportunity, intelligence } = payload;
+          const regime = unified?.migration_regime;
+          detail.structural_intelligence = regime ? { ...intelligence, migration_regime: regime,
+            migration_structure: regime.category, migration_structure_label: regime.label } : intelligence;
+          const helper = globalObject.edgeSymbolInvestigation;
+          const model = helper.create(detail, history, opportunity, sealed_history, unified);
+          detail.near_miss_events = model.near;
+          detail.mss = model.mss;
+          componentState.dockMappingScope = globalObject.edgeZoneMapping.readScope(detail, {
+            history, intelligence, aliases: sealed_history?.native_mrz_references,
+            instrument: { symbol, id: sealed_history?.evidence_snapshot?.instrument_id || null },
+            ticker: globalObject.edgeZoneMapping.tickerIdentity(symbol, detail),
+          });
+          if (map) map.update(detail);
+          else {
+            target.replaceChildren();
+            componentState.viewport = createOpportunityViewport(detail, componentState.rangeDays, options.initialViewport);
+            map = renderMapComponent(target, detail, componentState, options);
+          }
+        },
+        onError(error) {
+          target.replaceChildren(ui.status("error", error.message));
+        },
+      });
+    }
     const loadSymbol = async (symbol, cursor = null, preload = false) => {
       const request = ++requestSequence;
       const params = new URLSearchParams();
@@ -1803,6 +1914,6 @@
     renderSymbol,
     renderInvestigation,
     timelineRows,
-    timeBounds,
+    timeBounds, refreshOpportunityViewport, retainSelection,
   };
 })(window);

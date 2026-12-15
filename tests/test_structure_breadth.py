@@ -32,6 +32,16 @@ def canonical(midpoints):
 
 
 class StructureBreadthTests(unittest.TestCase):
+    def test_rolling_breadth_ages_out_without_new_evidence(self):
+        for days in (1, 5, 20):
+            with self.subTest(days=days):
+                boundary = END - timedelta(days=days)
+                confirmed_at = boundary + timedelta(seconds=10)
+                evidence = symbol([{**development("LH", days), "confirmed_at": confirmed_at}])
+                self.assertEqual(evidence.evaluate(boundary, END)["outcome"], "LH")
+                self.assertEqual(evidence.evaluate(confirmed_at, END + timedelta(seconds=10))["outcome"],
+                                 "no_development")
+
     def test_reference_fixture_reconciles_mutually_exclusive_contributors(self):
         fixtures = {'NBIS': ('HL', 'HH'), 'IREN': ('HL',), 'CRWV': ('LH', 'LL'),
                     'HIVE': ('LL', 'HL'), 'HUT': (), 'MSTR': ('HL', 'HH')}

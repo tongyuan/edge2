@@ -2876,13 +2876,16 @@ class EdgeRepository:
         finally:
             connection.close()
 
-    def symbol_inspection_history(self, symbol: str, *, as_known_at: datetime | None = None) -> dict[str, Any]:
+    def symbol_inspection_history(self, symbol: str, *, as_known_at: datetime | None = None, connection=None) -> dict[str, Any]:
         """Return canonical migrations and the recorded candidate at each Near Miss episode."""
         normalized = normalize_symbol(symbol)
         params = {"symbol": normalized, "cutoff": as_known_at}
-        connection = connect(self.database_url)
+        owns_connection = connection is None
+        if owns_connection:
+            connection = connect(self.database_url)
         try:
-            connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            if owns_connection:
+                connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
                     """
@@ -3058,7 +3061,8 @@ class EdgeRepository:
                     "structural_developments": developments,
                 }
         finally:
-            connection.close()
+            if owns_connection:
+                connection.close()
 
     def schema_43_observations(self) -> tuple[Observation, ...]:
         """Return the complete canonical sample for read-only diagnostics."""
@@ -3086,6 +3090,7 @@ class EdgeRepository:
         self,
         *,
         symbols: Sequence[str] | None = None,
+        connection=None,
     ) -> dict[str, Any]:
         """Capture canonical opportunity inputs in one read-only snapshot.
 
@@ -3096,12 +3101,12 @@ class EdgeRepository:
         normalized_symbols = sorted(
             {normalize_symbol(symbol) for symbol in (symbols or ())}
         )
-        connection = connect(self.database_url)
+        owns_connection = connection is None
+        if owns_connection:
+            connection = connect(self.database_url)
         try:
-            connection.set_session(
-                readonly=True,
-                isolation_level="REPEATABLE READ",
-            )
+            if owns_connection:
+                connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute("SELECT transaction_timestamp() AS as_of")
                 as_of = cursor.fetchone()["as_of"]
@@ -3229,7 +3234,8 @@ class EdgeRepository:
                     "current_pressure_events": current_pressure_events,
                 }
         finally:
-            connection.close()
+            if owns_connection:
+                connection.close()
 
     def activation_feasibility_inputs(
         self,
@@ -3470,17 +3476,18 @@ class EdgeRepository:
         window: str,
         *,
         group_id: int | None = None,
+        connection=None,
     ) -> dict[str, Any] | None:
         """Capture every Stage A input inside one read-only snapshot."""
         duration = LOCATION_HISTORY_WINDOWS.get(window)
         if duration is None:
             raise ValueError(f"Unsupported group-evidence window: {window}")
-        connection = connect(self.database_url)
+        owns_connection = connection is None
+        if owns_connection:
+            connection = connect(self.database_url)
         try:
-            connection.set_session(
-                readonly=True,
-                isolation_level="REPEATABLE READ",
-            )
+            if owns_connection:
+                connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute("SELECT transaction_timestamp() AS as_of")
                 as_of = cursor.fetchone()["as_of"]
@@ -3828,20 +3835,25 @@ class EdgeRepository:
                     "structural_history_events": structural_history_events,
                 }
         finally:
-            connection.close()
+            if owns_connection:
+                connection.close()
 
     def structural_intelligence(
         self,
         symbol: str,
         *,
         as_known_at: datetime | None = None,
+        connection=None,
     ) -> dict[str, Any]:
         """Return the authoritative structural result at a knowledge cutoff."""
         normalized = normalize_symbol(symbol)
         cutoff = as_known_at or datetime.now(timezone.utc)
-        connection = connect(self.database_url)
+        owns_connection = connection is None
+        if owns_connection:
+            connection = connect(self.database_url)
         try:
-            connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            if owns_connection:
+                connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
                     """
@@ -3873,12 +3885,16 @@ class EdgeRepository:
                     result["symbol"] = normalized
                 return result
         finally:
-            connection.close()
+            if owns_connection:
+                connection.close()
 
-    def saved_groups(self) -> list[dict[str, Any]]:
-        connection = connect(self.database_url)
+    def saved_groups(self, *, connection=None) -> list[dict[str, Any]]:
+        owns_connection = connection is None
+        if owns_connection:
+            connection = connect(self.database_url)
         try:
-            connection.set_session(readonly=True)
+            if owns_connection:
+                connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
                     """
@@ -3889,7 +3905,8 @@ class EdgeRepository:
                 )
                 return [saved_group_payload(row) for row in cursor.fetchall()]
         finally:
-            connection.close()
+            if owns_connection:
+                connection.close()
 
     def get_instrument_taxonomy(self, symbol: str) -> dict[str, Any] | None:
         normalized = normalize_symbol(symbol)
