@@ -131,8 +131,8 @@
 
   function formatNotificationTimestamp(value, formatter = null) {
     const resolvedFormatter = formatter || (
-      typeof formatOperatorTimestampUtcMinus4 === "function"
-        ? formatOperatorTimestampUtcMinus4
+      typeof formatOperatorTimestamp === "function"
+        ? formatOperatorTimestamp
         : null
     );
     return resolvedFormatter?.(value) || "Time unavailable";

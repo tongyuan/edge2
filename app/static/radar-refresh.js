@@ -139,7 +139,7 @@
     let refreshing = false;
     let failed = false;
     let timer;
-    const time = (value) => globalObject.formatOperatorTimestampUtcMinus4?.(value) || "Unavailable";
+    const time = (value) => globalObject.formatOperatorTimestamp?.(value) || "Unavailable";
     function changed(settled = false) {
       globalObject.clearTimeout(timer);
       if (signal?.aborted) return;

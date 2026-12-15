@@ -12,7 +12,7 @@ const {
   percentageText,
 } = require("../app/static/monitor-presentation.js");
 const {
-  formatOperatorTimestampUtcMinus4,
+  formatOperatorTimestamp,
 } = require("../app/static/operator-time.js");
 
 const formatPrice = (value) => value == null ? "—" : new Intl.NumberFormat("en-US", {
@@ -51,11 +51,11 @@ assert.deepEqual(
       minimum_required_allowance_pct: "1.02",
       production_threshold_pct: "1",
     },
-  }, formatOperatorTimestampUtcMinus4),
+  }, formatOperatorTimestamp),
   {
     primary: "OPERATOR PROMOTED",
     secondary: [
-      "Promoted · 04 Sept 2026 · 17:43 UTC−4",
+      "Promoted · 04 Sept 2026 · 17:43 EDT",
       "1.02% required / 1.00% threshold",
     ],
   },
@@ -78,12 +78,12 @@ assert.deepEqual(
       minimum_required_allowance_pct: "0.97",
       supporting_observation_count: 4,
     },
-  }, () => "4 Sep 2026 · 01:00 UTC−4", formatPrice),
+  }, () => "4 Sep 2026 · 01:00 EDT", formatPrice),
   {
     primary: "943.1–948.7",
     secondary: [
       "Midpoint · 945.9",
-      "Qualified · 4 Sep 2026 · 01:00 UTC−4",
+      "Qualified · 4 Sep 2026 · 01:00 EDT",
       "0.97% · 4 observations",
     ],
   },
@@ -92,7 +92,7 @@ assert.equal(buildProductionConfirmationPresentation({}), null);
 assert.equal(
   buildMigrationPresentation(
     { mrz_status: "active", migration: { has_migrated: false } },
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
     formatPrice,
   ),
   null,
@@ -109,10 +109,10 @@ assert.deepEqual(
       current_lower: 0.4034,
       current_upper: 0.4083,
     },
-  }, formatOperatorTimestampUtcMinus4, formatPrice),
+  }, formatOperatorTimestamp, formatPrice),
   {
     title: "↑ MIGRATED",
-    timestamp: "24 Aug 2026 · 12:00 UTC−4",
+    timestamp: "24 Aug 2026 · 12:00 EDT",
     previousRange: "0.3936–0.3966",
     currentRange: "0.4034–0.4083",
   },
@@ -128,27 +128,27 @@ assert.equal(
       current_lower: 170,
       current_upper: 170.6,
     },
-  }, () => "24 Aug 2026 · 13:00 UTC−4", formatPrice).title,
+  }, () => "24 Aug 2026 · 13:00 EDT", formatPrice).title,
   "↓ MIGRATED",
 );
 assert.equal(
   formatActivatedAt(
     { mrz_status: "active", activated_at: "2026-08-24T02:21:00Z" },
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
   ),
-  "23 Aug 2026 · 22:21 UTC−4",
+  "23 Aug 2026 · 22:21 EDT",
 );
 assert.equal(
   formatActivatedAt(
     { mrz_status: "unestablished", activated_at: "2026-08-24T02:21:00Z" },
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
   ),
   null,
 );
 assert.equal(
   formatActivatedAt(
     { mrz_status: "active", activated_at: null },
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
   ),
   null,
 );
@@ -160,14 +160,14 @@ assert.deepEqual(
     btd_window_started_at: "2026-08-20T18:05:00Z",
     str_window_observation_count: 6,
     str_window_started_at: "2026-08-20T20:42:00Z",
-  }, formatOperatorTimestampUtcMinus4),
+  }, formatOperatorTimestamp),
   {
     primary: "No qualifying concentration",
     secondary: [
       "BTD · 3 reclaim observations",
-      "BTD window since · 20 Aug 2026 · 14:05 UTC−4",
+      "BTD window since · 20 Aug 2026 · 14:05 EDT",
       "STR · 6 rejection observations",
-      "STR window since · 20 Aug 2026 · 16:42 UTC−4",
+      "STR window since · 20 Aug 2026 · 16:42 EDT",
     ],
     checks: [],
   },
@@ -180,13 +180,13 @@ assert.deepEqual(
     btd_window_started_at: null,
     str_window_observation_count: 1,
     str_window_started_at: "2026-08-20T20:42:00Z",
-  }, formatOperatorTimestampUtcMinus4),
+  }, formatOperatorTimestamp),
   {
     primary: "No qualifying concentration",
     secondary: [
       "BTD · 0 reclaim observations",
       "STR · 1 rejection observation",
-      "STR window since · 20 Aug 2026 · 16:42 UTC−4",
+      "STR window since · 20 Aug 2026 · 16:42 EDT",
     ],
     checks: [],
   },
@@ -199,7 +199,7 @@ assert.deepEqual(
     btd_window_started_at: "2026-08-20T18:05:00Z",
     str_window_observation_count: 0,
     str_window_started_at: "2026-08-20T20:42:00Z",
-  }, formatOperatorTimestampUtcMinus4),
+  }, formatOperatorTimestamp),
   { primary: "No qualifying concentration", secondary: [], checks: [] },
 );
 
@@ -212,11 +212,11 @@ assert.deepEqual(
     activated_at: "2026-08-28T19:31:00Z",
     formation_duration_seconds: 11700,
     btd_window_started_at: "2026-08-20T18:05:00Z",
-  }, formatOperatorTimestampUtcMinus4),
+  }, formatOperatorTimestamp),
   {
     primary: "4 qualifying reclaim observations",
     secondary: [
-      "First reclaim · 24 Aug 2026 · 14:31 UTC−4",
+      "First reclaim · 24 Aug 2026 · 14:31 EDT",
       "Formation duration · 3h 15m",
     ],
     checks: [],
@@ -230,11 +230,11 @@ assert.deepEqual(
     supporting_observation_count: 6,
     formation_started_at: "2026-08-25T05:45:00Z",
     formation_duration_seconds: 280800,
-  }, formatOperatorTimestampUtcMinus4),
+  }, formatOperatorTimestamp),
   {
     primary: "6 qualifying rejection observations",
     secondary: [
-      "First rejection · 25 Aug 2026 · 01:45 UTC−4",
+      "First rejection · 25 Aug 2026 · 01:45 EDT",
       "Formation duration · 3d 6h",
     ],
     checks: [],
@@ -370,7 +370,7 @@ const activeWithDiagnostic = buildEvidencePresentation({
   concentration_checks: {
     STR: { route: "STR", retained_observation_count: 5, result: "TOO_DISPERSED" },
   },
-}, formatOperatorTimestampUtcMinus4, formatPrice, formatLocation);
+}, formatOperatorTimestamp, formatPrice, formatLocation);
 assert.deepEqual(activeWithDiagnostic.checks, []);
 
 const unestablishedWithDiagnostic = buildEvidencePresentation({
@@ -392,7 +392,7 @@ const unestablishedWithDiagnostic = buildEvidencePresentation({
       result: "INSUFFICIENT_OBSERVATIONS",
     },
   },
-}, formatOperatorTimestampUtcMinus4, formatPrice, formatLocation);
+}, formatOperatorTimestamp, formatPrice, formatLocation);
 assert.deepEqual(unestablishedWithDiagnostic.checks, [insufficientCheck]);
 
 assert.equal(
@@ -402,9 +402,9 @@ assert.equal(
       latest_observation_type: "reclaim",
       latest_observed_at: "2026-08-21T01:30:00Z",
     },
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
   ),
-  "BTD reclaim · 20 Aug 2026 · 21:30 UTC−4",
+  "BTD reclaim · 20 Aug 2026 · 21:30 EDT",
 );
 
 assert.equal(
@@ -414,19 +414,19 @@ assert.equal(
       latest_observation_type: "rejection",
       latest_observed_at: "2026-08-21T01:30:00Z",
     },
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
   ),
-  "STR rejection · 20 Aug 2026 · 21:30 UTC−4",
+  "STR rejection · 20 Aug 2026 · 21:30 EDT",
 );
 
 const stableActivatedAt = formatActivatedAt(
   { mrz_status: "active", activated_at: "2026-08-24T02:21:00Z", latest_observed_at: "2026-08-24T02:21:00Z" },
-  formatOperatorTimestampUtcMinus4,
+  formatOperatorTimestamp,
 );
 assert.equal(
   formatActivatedAt(
     { mrz_status: "active", activated_at: "2026-08-24T02:21:00Z", latest_observed_at: "2026-08-24T05:45:00Z" },
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
   ),
   stableActivatedAt,
 );

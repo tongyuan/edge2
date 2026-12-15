@@ -48,8 +48,7 @@
 
   function exactTime(value) {
     if (!value) return "Unavailable";
-    return globalObject.formatOperatorTimestampUtcMinus4?.(value)
-      || new Date(value).toLocaleString();
+    return globalObject.formatOperatorTimestamp?.(value) || "—";
   }
 
   function checkpointOf(detail) {
@@ -110,7 +109,7 @@
   }
 
   function shortTime(value) {
-    return globalObject.formatOperatorDateUtcMinus4?.(value, false) || "—";
+    return globalObject.formatOperatorDate?.(value, false) || "—";
   }
 
   function price(value) {
@@ -387,7 +386,7 @@
     context.fillStyle = "#c5d1dd";
     context.fillText("Price", 12, 18);
     context.textAlign = "right";
-    context.fillText("Event time (UTC−4) →", width - margin.right, height - 5);
+    context.fillText("Event time (New York) →", width - margin.right, height - 5);
 
     if (options.timeCursor && Number.isFinite(parseTime(options.timeCursor))) {
       const cursorX = x(options.timeCursor);
@@ -706,7 +705,7 @@
     const table = node("table", "opportunity-timeline-table");
     const head = node("thead", "");
     head.innerHTML = scopedRows
-      ? "<tr><th>Occurred at (UTC−4)</th><th>Category</th><th>Event</th><th>Price / bounds</th><th>Details</th></tr>"
+      ? "<tr><th>Occurred at (New York)</th><th>Category</th><th>Event</th><th>Price / bounds</th><th>Details</th></tr>"
       : "<tr><th>Observed / known</th><th>Tracker</th><th>Event</th><th>Price / structural zone</th><th>Evidence details</th></tr>";
     const rows = scopedRows || timelineRowsForMode(detail, mode);
     const selectedIndex = selectedId ? rows.findIndex((row) => eventIdentity(row) === selectedId) : -1;

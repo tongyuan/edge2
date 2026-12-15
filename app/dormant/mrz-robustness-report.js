@@ -304,7 +304,7 @@
     globalScope.document.addEventListener("DOMContentLoaded", () => setupPage(
       globalScope.document,
       globalScope.fetch.bind(globalScope),
-      globalScope.formatOperatorTimestampUtcMinus4,
+      globalScope.formatOperatorTimestamp,
     ));
   }
 }(typeof globalThis !== "undefined" ? globalThis : this));

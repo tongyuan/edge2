@@ -42,12 +42,11 @@
 
   function exactTime(value) {
     if (!value) return "Unavailable";
-    return globalObject.formatOperatorTimestampUtcMinus4?.(value) || new Date(value).toLocaleString();
+    return globalObject.formatOperatorTimestamp?.(value) || "—";
   }
 
   function shortDate(value) {
-    if (!value) return "—";
-    return new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    return globalObject.formatOperatorDate?.(value, false) || "—";
   }
 
   function relativeTime(value) {
@@ -61,9 +60,7 @@
   }
 
   function operatorDate(value) {
-    if (!value) return "—";
-    const shifted = new Date(new Date(value).getTime() - (4 * 60 * 60 * 1000));
-    return shifted.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+    return globalObject.formatOperatorDate?.(value) || "—";
   }
 
   function ratio(numerator, denominator) {

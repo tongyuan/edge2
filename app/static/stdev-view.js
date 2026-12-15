@@ -69,16 +69,16 @@
       header.className = tag.depth ? `stdev-route-${row.route}` : "radar3-muted";
       header.textContent = `${label} · ${tagText(tag)}${tag.depth ? " · Qualifies" : ""}`;
       const facts = doc.createElement("dl");
-      const utc4 = globalObject.formatOperatorTimestampUtcMinus4;
+      const operatorTime = globalObject.formatOperatorTimestamp;
       const rows = [
         ["Status", tag.status.replaceAll("_", " ")],
         ["Exact standardized position", tag.supplied_z],
         ["Zone", tag.validated_zone || tag.supplied_zone],
         ["Uncertain at", tag.ambiguous_depths?.map((value) => `${value}SD`).join(", ")],
-        ["Reference close (UTC−4)", tag.reference_close_ms && Number.isFinite(new Date(tag.reference_close_ms).valueOf())
-          ? utc4?.(new Date(tag.reference_close_ms).toISOString()) : null],
+        ["Reference close (New York)", tag.reference_close_ms && Number.isFinite(new Date(tag.reference_close_ms).valueOf())
+          ? operatorTime?.(new Date(tag.reference_close_ms).toISOString()) : null],
         ["EQM", tag.eqm], ["Standard deviation", tag.sd], ["Methodology", tag.methodology],
-        ["First known (UTC−4)", tag.first_known_at && utc4?.(tag.first_known_at)],
+        ["First known (New York)", tag.first_known_at && operatorTime?.(tag.first_known_at)],
       ];
       for (const [name, value] of rows) {
         if (!value) continue;

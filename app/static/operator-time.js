@@ -1,7 +1,7 @@
-const UTC_MINUS_4_OFFSET_MILLISECONDS = 4 * 60 * 60 * 1000;
+const operatorTimeZone = "America/New_York";
 
 const operatorTimestampFormatter = new Intl.DateTimeFormat("en-GB", {
-  timeZone: "UTC",
+  timeZone: operatorTimeZone,
   day: "2-digit",
   month: "short",
   year: "numeric",
@@ -10,30 +10,45 @@ const operatorTimestampFormatter = new Intl.DateTimeFormat("en-GB", {
   hourCycle: "h23",
 });
 
-function formatOperatorTimestampUtcMinus4(value) {
-  if (!value) return null;
-  const timestamp = new Date(value);
-  if (Number.isNaN(timestamp.getTime())) return null;
-  const shiftedTimestamp = new Date(timestamp.getTime() - UTC_MINUS_4_OFFSET_MILLISECONDS);
-  const parts = Object.fromEntries(
-    operatorTimestampFormatter.formatToParts(shiftedTimestamp)
-      .filter(({ type }) => type !== "literal")
-      .map(({ type, value: partValue }) => [type, partValue]),
-  );
-  return `${parts.day} ${parts.month} ${parts.year} · ${parts.hour}:${parts.minute} UTC−4`;
+const operatorZoneFormatter = new Intl.DateTimeFormat("en-US", {
+  timeZone: operatorTimeZone,
+  timeZoneName: "short",
+});
+
+const operatorDateFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: operatorTimeZone,
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+
+function operatorInstant(value) {
+  if (value === null || value === undefined || value === "") return null;
+  // A wall-clock string without an offset would depend on the device timezone.
+  if (typeof value === "string" && !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return null;
+  const instant = new Date(value);
+  return Number.isFinite(instant.getTime()) ? instant : null;
 }
 
-const operatorDateFormatter = new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", day: "numeric", month: "short" });
+function formatOperatorTimestamp(value) {
+  const instant = operatorInstant(value);
+  if (!instant) return null;
+  const parts = Object.fromEntries(
+    operatorTimestampFormatter.formatToParts(instant).map(({ type, value }) => [type, value]),
+  );
+  const zone = operatorZoneFormatter.formatToParts(instant).find(({ type }) => type === "timeZoneName").value;
+  return `${parts.day} ${parts.month} ${parts.year} · ${parts.hour}:${parts.minute} ${zone}`;
+}
 
-function formatOperatorDateUtcMinus4(value, includeYear = true) {
-  if (value === null || value === undefined || value === "") return null;
-  const instant = new Date(value).getTime();
-  if (!Number.isFinite(instant)) return null;
-  const date = new Date(instant - UTC_MINUS_4_OFFSET_MILLISECONDS);
-  const label = operatorDateFormatter.format(date);
-  return includeYear ? `${label} ${date.getUTCFullYear()}` : label;
+function formatOperatorDate(value, includeYear = true) {
+  const instant = operatorInstant(value);
+  if (!instant) return null;
+  const { day, month, year } = Object.fromEntries(
+    operatorDateFormatter.formatToParts(instant).map(({ type, value }) => [type, value]),
+  );
+  return includeYear ? `${day} ${month} ${year}` : `${day} ${month}`;
 }
 
 if (typeof module === "object" && module.exports) {
-  module.exports = { formatOperatorTimestampUtcMinus4, formatOperatorDateUtcMinus4 };
+  module.exports = { formatOperatorTimestamp, formatOperatorDate };
 }

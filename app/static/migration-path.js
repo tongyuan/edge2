@@ -16,7 +16,7 @@
       .sort((a, b) => a.time - b.time || a.sequence - b.sequence || String(a.event_key).localeCompare(String(b.event_key)));
   }
 
-  function dateLabel(value) { return globalObject.formatOperatorDateUtcMinus4?.(value) || "—"; }
+  function dateLabel(value) { return globalObject.formatOperatorDate?.(value) || "—"; }
   function countLabel(count) { return `${count} migration${count === 1 ? "" : "s"}`; }
   function byId(id) { return document.querySelector(id); }
   function sequenceWindow(records, intelligence) {

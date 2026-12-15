@@ -10,7 +10,7 @@
   };
   const parseTime = (value) => value ? new Date(value).getTime() : Number.NaN;
   const exactTime = (value) => value
-    ? (globalObject.formatOperatorTimestampUtcMinus4?.(value) || new Date(value).toLocaleString())
+    ? (globalObject.formatOperatorTimestamp?.(value) || "—")
     : "Unavailable";
   const exactPrice = (value) => {
     const numeric = Number(value);

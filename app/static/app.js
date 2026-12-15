@@ -979,12 +979,12 @@ function renderUniversePressure(payload) {
 }
 
 function formatPathTimestamp(value) {
-  const formatted = formatOperatorTimestampUtcMinus4(value);
+  const formatted = formatOperatorTimestamp(value);
   return formatted || "Time unavailable";
 }
 
 function formatPathTick(value) {
-  const formatted = formatOperatorTimestampUtcMinus4(value);
+  const formatted = formatOperatorTimestamp(value);
   return formatted ? formatted.split(" · ")[0] : "—";
 }
 
@@ -1280,7 +1280,7 @@ function authorityProvenance(label, authority = {}) {
     definitionRow("Route", authority.route_owner),
     definitionRow("MRZ", range),
     definitionRow("Midpoint", formatPrice(authority.midpoint)),
-    definitionRow("Activated", formatOperatorTimestampUtcMinus4(authority.activated_at)),
+    definitionRow("Activated", formatOperatorTimestamp(authority.activated_at)),
     definitionRow("Source", String(authority.activation_source || "").replaceAll("_", " ")),
     definitionRow("Authority event", authority.authority_event_key),
   );
@@ -1321,7 +1321,7 @@ function migrationEvidenceRecord(record) {
   const timestamp = document.createElement("time");
   timestamp.className = "migration-evidence-time";
   timestamp.dateTime = record.migrated_at;
-  timestamp.textContent = formatOperatorTimestampUtcMinus4(record.migrated_at) || "—";
+  timestamp.textContent = formatOperatorTimestamp(record.migrated_at) || "—";
   summary.append(heading, ranges, timestamp);
 
   const provenance = document.createElement("div");
@@ -1336,7 +1336,7 @@ function migrationEvidenceRecord(record) {
   metadata.className = "migration-event-metadata";
   metadata.append(
     definitionRow("Direction", record.direction),
-    definitionRow("Migrated", formatOperatorTimestampUtcMinus4(record.migrated_at)),
+    definitionRow("Migrated", formatOperatorTimestamp(record.migrated_at)),
     definitionRow("Midpoint delta", signedMetric(record.midpoint_delta)),
     definitionRow("Midpoint delta %", signedMetric(record.midpoint_delta_pct, "%")),
     definitionRow("Evidence", `${record.confirming_observation_count} confirming observations`),
@@ -1674,12 +1674,12 @@ function renderSymbol(state) {
   fields.bounds.textContent = active
     ? `${formatPrice(state.core_mrz_lower)} – ${formatPrice(state.core_mrz_upper)}`
     : "—";
-  const activatedAt = formatActivatedAt(state, formatOperatorTimestampUtcMinus4);
+  const activatedAt = formatActivatedAt(state, formatOperatorTimestamp);
   fields.activation.hidden = !activatedAt;
   fields.activatedAt.textContent = activatedAt || "—";
   const migration = buildMigrationPresentation(
     state,
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
     formatPrice,
   );
   fields.migration.hidden = migration === null;
@@ -1691,7 +1691,7 @@ function renderSymbol(state) {
   fields.currentLocationContext.textContent = state.current_location_context || "—";
   const evidence = buildEvidencePresentation(
     state,
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
     formatPrice,
     formatLocation,
   );
@@ -1699,12 +1699,12 @@ function renderSymbol(state) {
   renderFact(
     fields.latest,
     formatPrice(state.latest_observation_price),
-    [formatLatestObservationContext(state, formatOperatorTimestampUtcMinus4)],
+    [formatLatestObservationContext(state, formatOperatorTimestamp)],
   );
   fields.midpoint.textContent = formatPrice(state.core_mrz_midpoint);
   const activationSource = buildActivationSourcePresentation(
     state,
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
   );
   fields.activationSourceFact.hidden = activationSource === null;
   renderFact(
@@ -1714,7 +1714,7 @@ function renderSymbol(state) {
   );
   const productionConfirmation = buildProductionConfirmationPresentation(
     state,
-    formatOperatorTimestampUtcMinus4,
+    formatOperatorTimestamp,
     formatPrice,
   );
   fields.productionConfirmationFact.hidden = productionConfirmation === null;

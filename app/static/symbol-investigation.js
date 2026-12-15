@@ -17,7 +17,7 @@
   };
   const human = (value) => String(value || "").replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
   const instant = (value) => value ? Date.parse(value) : -Infinity;
-  const exactTime = (value) => globalObject.formatOperatorTimestampUtcMinus4?.(value);
+  const exactTime = (value) => globalObject.formatOperatorTimestamp?.(value);
   const label = (item) => item.label || typeLabels[item.event_type] || human(item.event_type);
   const proof = (version, evidence) => version && evidence ? `${evidence}|${version}` : null;
 
@@ -244,8 +244,8 @@
       group.append(element("dt", "", term), element("dd", "", value));
       list.append(group);
     };
-    field(headline, "Occurred at (UTC−4)", exactTime(selected.effective_at));
-    if (isMss && selected.known_at) field(headline, "Seal recorded at (UTC−4)", exactTime(selected.known_at));
+    field(headline, "Occurred at (New York)", exactTime(selected.effective_at));
+    if (isMss && selected.known_at) field(headline, "Seal recorded at (New York)", exactTime(selected.known_at));
     if (!isMss) field(headline, "Route", selected.route);
     if (isStdev) field(headline, "Observation", human(selected.observation_type));
     const location = (selected.ipda_location || selected.structural_location || selected.formation_ipda_location || "").replace(/_core_mrz$/, "");

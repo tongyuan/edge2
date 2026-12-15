@@ -480,7 +480,7 @@ if (typeof document !== "undefined") {
     function renderReports() {
       activeReports.innerHTML = reportMarkup(
         reports,
-        formatOperatorTimestampUtcMinus4,
+        formatOperatorTimestamp,
         filterMode,
         requestedSymbol,
         searchQuery,
@@ -511,7 +511,7 @@ if (typeof document !== "undefined") {
         const response = await fetch("/api/diagnostics/mrz-robustness", { cache: "no-store" });
         if (!response.ok) throw new Error(`Report request failed (${response.status})`);
         const report = await response.json();
-        document.getElementById("generatedAt").textContent = formatOperatorTimestampUtcMinus4(report.generated_at) || "—";
+        document.getElementById("generatedAt").textContent = formatOperatorTimestamp(report.generated_at) || "—";
         document.getElementById("activeMrzCount").textContent = report.active_mrz_count;
         reports = report.active_mrzs;
         // Reveal a push-targeted card before its initial focus, even after a tab switch

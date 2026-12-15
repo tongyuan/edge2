@@ -112,13 +112,10 @@
   }
   function exactTime(value) {
     if (!value) return "—";
-    return globalObject.formatOperatorTimestampUtcMinus4?.(value)
-      || new Date(value).toLocaleString();
+    return globalObject.formatOperatorTimestamp?.(value) || "—";
   }
   function operatorDate(value) {
-    if (!value) return "—";
-    const shifted = new Date(new Date(value).getTime() - (4 * 60 * 60 * 1000));
-    return shifted.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+    return globalObject.formatOperatorDate?.(value) || "—";
   }
   function relativeTime(value) {
     const timestamp = new Date(value);
@@ -1185,7 +1182,7 @@
     }
     const table = element("table", "event-history-table");
     const head = element("thead", "");
-    head.innerHTML = "<tr><th>Date (UTC−4)</th><th>Symbol</th><th>Event</th><th>Details</th><th aria-label=\"Open\"></th></tr>";
+    head.innerHTML = "<tr><th>Date (New York)</th><th>Symbol</th><th>Event</th><th>Details</th><th aria-label=\"Open\"></th></tr>";
     const body = element("tbody", "");
     events.forEach((event) => {
       const row = element("tr", "");

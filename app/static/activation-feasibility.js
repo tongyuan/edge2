@@ -322,14 +322,14 @@ if (typeof document !== "undefined") {
       document.getElementById("qualificationHistoryCount").textContent =
         `Showing ${filtered.length} of ${qualificationSummaryCount(all)}`;
       document.getElementById("qualificationHistoryContent").innerHTML =
-        qualificationHistoryMarkup(filtered, formatOperatorTimestampUtcMinus4);
+        qualificationHistoryMarkup(filtered, formatOperatorTimestamp);
     }
 
     function renderReport(value) {
       report = value;
-      document.getElementById("generatedAt").textContent = formatOperatorTimestampUtcMinus4(value.generated_at) || "—";
-      const earliest = formatOperatorTimestampUtcMinus4(value.earliest_observation_at);
-      const latest = formatOperatorTimestampUtcMinus4(value.latest_observation_at);
+      document.getElementById("generatedAt").textContent = formatOperatorTimestamp(value.generated_at) || "—";
+      const earliest = formatOperatorTimestamp(value.earliest_observation_at);
+      const latest = formatOperatorTimestamp(value.latest_observation_at);
       document.getElementById("observationRange").textContent = earliest && latest ? `${earliest} → ${latest}` : "—";
       document.getElementById("totalObservations").textContent = value.total_observations_evaluated;
       document.getElementById("totalSymbols").textContent = value.total_normalized_symbols;
@@ -342,7 +342,7 @@ if (typeof document !== "undefined") {
       );
       document.getElementById("currentNearMissContent").innerHTML = currentNearMissMarkup(
         value.diagnosis?.current_production_near_misses,
-        formatOperatorTimestampUtcMinus4,
+        formatOperatorTimestamp,
       );
       document.getElementById("qualificationCount").textContent = qualificationSummaryCount(
         value.current_production_rule?.activations,
@@ -398,7 +398,7 @@ if (typeof document !== "undefined") {
       promotionTitle.textContent = `PROMOTE ${pendingPromotion.symbol} TO ACTIVE MRZ?`;
       promotionDetails.innerHTML = promotionConfirmationMarkup(
         pendingPromotion,
-        formatOperatorTimestampUtcMinus4,
+        formatOperatorTimestamp,
       );
       promotionError.hidden = true;
       confirmPromotion.disabled = false;

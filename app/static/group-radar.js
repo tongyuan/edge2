@@ -700,7 +700,7 @@
   }
 
   function time(value, unavailable = "Unavailable") {
-    return value ? globalObject.formatOperatorTimestampUtcMinus4(value) : unavailable;
+    return value ? globalObject.formatOperatorTimestamp(value) : unavailable;
   }
 
   function mssDrawer(options, group, content, rows) {
@@ -764,8 +764,8 @@
       content.append(filters);
     }
     const shown = category === "MRZ" && chosen !== "all" ? rows.filter((row) => row.direction === chosen) : rows;
-    const headers = category === "NM" ? ["Symbol", "Episode evidence (UTC−4)", "Candidate / Route", "Reference", "View"]
-      : ["Symbol", "Event time (UTC−4)", "Recorded (UTC−4)", "MRZ Range / Route", "Reference", "View"];
+    const headers = category === "NM" ? ["Symbol", "Episode evidence (New York)", "Candidate / Route", "Reference", "View"]
+      : ["Symbol", "Event time (New York)", "Recorded (New York)", "MRZ Range / Route", "Reference", "View"];
     function range(lower, upper) {
       return lower == null || upper == null ? null : `${lower}–${upper}`;
     }
@@ -841,7 +841,7 @@
         readout.replaceChildren(element("strong", "", `${row.symbol} · ${row.route} ${row.observation_type} · ${row.price}`),
           element("p", "radar3-muted", time(row.occurred_at)), stdev.observationDetails(globalObject.document, row));
       };
-      results.append(table(["Symbol", "Route", "Daily STDEV", "Weekly STDEV", "Observation price", "Occurred at (UTC−4)", "Open"], rows.map((row) => ({
+      results.append(table(["Symbol", "Route", "Daily STDEV", "Weekly STDEV", "Observation price", "Occurred at (New York)", "Open"], rows.map((row) => ({
         cells: [button(row.symbol, "radar3-link stdev-row-choice", () => select(row)), row.route, tag("D", row), tag("W", row),
           row.price, time(row.occurred_at),
           openLink({ ...row, checkpoint: snapshot.checkpoint, as_known_at: snapshot.as_known_at }, options, groupId, "SD")],
