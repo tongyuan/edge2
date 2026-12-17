@@ -90,6 +90,9 @@ def _check_capture(cursor: RealDictCursor, capture_id: str, *, origin: str) -> s
         return "capture has no instrument revision"
     if readiness["blocked"]:
         return "waiting for prior instrument revision"
+    if origin == "recovery":
+        from app.dhr_capture import check_recovery_capture
+        return check_recovery_capture(cursor, capture_id)
     cursor.execute(
         """SELECT v.version_id, v.instrument_id, v.lifecycle_id, v.effect, v.verification, v.payload,
                   e.kind, s.role, s.support_version_id, t.instrument_id AS support_instrument,
@@ -210,7 +213,10 @@ class CanonicalEvidenceLedger:
                     self._cutover_budget(cursor, deadline)
                     observations, promotion = _symbol_inputs(cursor, symbol)
                     replay = replay_symbol(observations, promoted_activation=promoted_active_from_row(promotion))
+                    from app.dhr_replay import witnesses
+                    retain = witnesses(cursor, symbol) is not None
                     capture_revision(cursor, capture, symbol, observations, replay, promotion,
+                                     retain_structural_baseline=retain,
                                      check_budget=lambda: self._cutover_budget(cursor, deadline))
                 self._cutover_budget(cursor, deadline)
                 problem = _check_capture(cursor, capture.capture_id, origin="baseline")
@@ -233,8 +239,20 @@ class CanonicalEvidenceLedger:
 
     def close_epoch(self, epoch_id: str) -> bool:
         """Close enrollment without deleting evidence or ever reusing tokens."""
-        with transaction(self.database_url) as connection, connection.cursor() as cursor:
+        with transaction(self.database_url) as connection, connection.cursor(cursor_factory=RealDictCursor) as cursor:
+            from app.dhr_capture import enabled
+
             cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", GATE)
+            if enabled(cursor):
+                cursor.execute(
+                    """SELECT EXISTS (
+                           SELECT 1 FROM dhr.committed_batch k JOIN cel_capture c USING(capture_id)
+                           LEFT JOIN cel_publication p USING(capture_id)
+                           WHERE c.epoch_id=%s AND p.capture_id IS NULL
+                       ) AS pending""", (epoch_id,),
+                )
+                if cursor.fetchone()["pending"]:
+                    raise CelIntegrityError("Seal or resolve committed recovery evidence before closing the epoch")
             cursor.execute("UPDATE cel_epoch SET active = FALSE WHERE epoch_id = %s AND active", (epoch_id,))
             return cursor.rowcount == 1
 
@@ -300,15 +318,24 @@ class CanonicalEvidenceLedger:
                 raise ValueError("Integrated MSS uses automatic evaluation")
             for capture in self._pending(cursor, epoch["epoch_id"]):
                 origin = capture["origin"]
-                if pivot_witness and origin == "stdev":
+                if pivot_witness and origin in {"stdev", "recovery"}:
                     continue
                 if _check_capture(cursor, capture["capture_id"], origin=origin) is None:
                     checkpoint = _seal(cursor, epoch["epoch_id"], epoch["head"], capture["capture_id"])
-                    if scope is not None and origin != "stdev":
+                    held = False
+                    if origin == "reconcile":
+                        cursor.execute("SELECT operation_key LIKE 'dhr-hold:%%' AS held FROM cel_capture WHERE capture_id=%s",
+                                       (capture["capture_id"],))
+                        held = cursor.fetchone()["held"]
+                    if not held and scope is not None and origin not in {"stdev", "recovery"}:
                         PivotJournal(self, cursor).publish(
                             checkpoint, capture["capture_id"], scope["enabled_after"], pivot_witness,
                             mss_after=scope["mss_after"],
                         )
+                        if origin == "forward" and scope["mss_after"] is not None:
+                            from app.unified_mss_notifications import record_at_publication
+
+                            record_at_publication(self, cursor, checkpoint, capture["capture_id"])
                     return checkpoint
             return None
 
@@ -418,7 +445,7 @@ class CanonicalEvidenceLedger:
 
     @contextmanager
     def _read(self):
-        with transaction(self.database_url) as connection:
+        with transaction(self.database_url, evidence_read=True) as connection:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 yield cursor
@@ -501,8 +528,13 @@ class CanonicalEvidenceLedger:
                        JOIN cel_version v USING (epoch_id, instrument_id, revision_no)
                        WHERE p.epoch_id = %(epoch)s AND p.publication_no <= %(head)s
                        UNION ALL
-                       SELECT v.*, 1 AS publication_no, 'baseline', 'baseline'
+                       SELECT v.*, 1 AS publication_no,
+                              CASE WHEN source_capture.origin='recovery' THEN 'recovery' ELSE 'baseline' END,
+                              CASE WHEN source_capture.origin='recovery' THEN source_capture.operation_key ELSE 'baseline' END
                        FROM cel_baseline_ref b JOIN cel_version v USING (version_id)
+                       JOIN cel_revision source_revision ON source_revision.epoch_id=v.epoch_id
+                            AND source_revision.instrument_id=v.instrument_id AND source_revision.revision_no=v.revision_no
+                       JOIN cel_capture source_capture ON source_capture.capture_id=source_revision.capture_id
                        WHERE b.epoch_id = %(epoch)s
                    ), selected AS (
                        SELECT *, row_number() OVER (PARTITION BY evidence_id ORDER BY publication_no DESC) AS position

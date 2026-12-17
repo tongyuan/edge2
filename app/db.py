@@ -16,9 +16,26 @@ def connect(database_url: str) -> PGConnection:
     return psycopg2.connect(database_url, application_name="edge2")
 
 
-@contextmanager
-def transaction(database_url: str) -> Iterator[PGConnection]:
+def connect_evidence(database_url: str) -> PGConnection:
+    """Use the recovery publication boundary for native evidence consumers."""
     connection = connect(database_url)
+    try:
+        with connection, connection.cursor() as cursor:
+            cursor.execute("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'dhr_read')")
+            if cursor.fetchone()[0]:
+                cursor.execute("SELECT has_schema_privilege('dhr_read', 'USAGE')")
+                if not cursor.fetchone()[0]:
+                    raise PermissionError("The evidence reader lacks the recovery publication scope")
+                cursor.execute("SELECT set_config('search_path', 'pg_catalog, dhr_read, public, pg_temp', false)")
+        return connection
+    except BaseException:
+        connection.close()
+        raise
+
+
+@contextmanager
+def transaction(database_url: str, *, evidence_read: bool = False) -> Iterator[PGConnection]:
+    connection = (connect_evidence if evidence_read else connect)(database_url)
     try:
         yield connection
         connection.commit()

@@ -165,10 +165,10 @@
 
   function resolve(model, options = {}) {
     const { event, evidenceId, versionId, kind, development } = options;
-    const exact = model.rows.find((row) => (development && row.development_id === development)
-      || (event && row.canonical_event_id === event && (!kind || row.event_type === kind)
+    if (development) return model.rows.find((row) => row.development_id === development) || null;
+    const exact = model.rows.find((row) => event && row.canonical_event_id === event && (!kind || row.event_type === kind)
         && (!evidenceId || row.evidence_id === evidenceId || row.trigger_evidence?.evidence_id === evidenceId)
-        && (!versionId || row.version_id === versionId || row.trigger_evidence?.version_id === versionId)));
+        && (!versionId || row.version_id === versionId || row.trigger_evidence?.version_id === versionId));
     if (exact) return exact;
     if (kind === "BULLISH_MSS" || kind === "BEARISH_MSS") return null;
     if (evidenceId || versionId) {

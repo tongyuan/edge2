@@ -174,9 +174,15 @@ def _write_state(cursor: RealDictCursor, capture: Capture, instrument: str, revi
                  payload: dict, supports: list[tuple[str, int, str]], verification: str,
                  *, retract: bool = False) -> tuple[str, str]:
     fingerprint = digest([payload, supports, lifecycle, PRODUCER_VERSION])
-    if (previous and previous["effect"] != "retract" and not retract
-            and previous["digest"] == fingerprint and previous["epoch_id"] == capture.epoch_id):
-        return previous["version_id"], previous["verification"]
+    if previous and previous["effect"] != "retract" and not retract and previous["digest"] == fingerprint:
+        if previous["epoch_id"] == capture.epoch_id:
+            return previous["version_id"], previous["verification"]
+        cursor.execute(
+            "SELECT 1 FROM cel_baseline_ref WHERE epoch_id=%s AND evidence_id=%s AND version_id=%s",
+            (capture.epoch_id, evidence, previous["version_id"]),
+        )
+        if cursor.fetchone() is not None:
+            return previous["version_id"], previous["verification"]
     effect = "assert"
     if previous:
         effect = "retract" if retract else "reinstate" if previous["effect"] == "retract" else "revise"
@@ -198,6 +204,7 @@ def capture_revision(cursor: RealDictCursor, capture: Capture, symbol: str,
                      observations: Sequence[Observation], replay: ReplayResult,
                      promotion: Mapping | None, *, accepted_observation_id: str | None = None,
                      recovered_observation_ids: tuple[str, ...] = (),
+                     retain_structural_baseline: bool = False,
                      check_budget: Callable[[], None] | None = None) -> None:
     baseline = capture.origin == "baseline"
     instrument = _instrument(cursor, symbol, observations)
@@ -251,6 +258,23 @@ def capture_revision(cursor: RealDictCursor, capture: Capture, symbol: str,
         if previous and previous["lifecycle_id"] != lifecycle:
             raise CelIntegrityError(f"Unresolved cross-lifecycle MRZ change for {key}")
 
+        if baseline and retain_structural_baseline:
+            native = {k: v for k, v in row.items() if k not in {"id", "created_at", "sequence", "event_key"}}
+            if (not previous or previous["effect"] == "retract"
+                    or digest(previous["payload"]["native"]) != digest(native)):
+                raise CelIntegrityError(f"Recovery baseline cannot re-admit the original MRZ witness for {key}")
+            cursor.execute(
+                """INSERT INTO cel_baseline_ref (epoch_id,instrument_id,revision_no,evidence_id,version_id)
+                   VALUES (%s,%s,1,%s,%s)""",
+                (capture.epoch_id, instrument, evidence, previous["version_id"]),
+            )
+            cursor.execute(
+                """INSERT INTO cel_source_alias (epoch_id,instrument_id,revision_no,native_key,evidence_id)
+                   VALUES (%s,%s,1,%s,%s)""", (capture.epoch_id, instrument, row["event_key"], evidence),
+            )
+            previous_version, previous_status = previous["version_id"], previous["verification"]
+            continue
+
         transition = transitions.get(row["event_key"])
         formation = tuple(promotion["supporting_observation_ids"]) if promoted else (
             transition.formation_event_ids if transition else ())
@@ -287,6 +311,8 @@ def capture_revision(cursor: RealDictCursor, capture: Capture, symbol: str,
 
     for evidence, previous in previous_states.items():
         if evidence not in seen and previous["effect"] != "retract":
+            if baseline and retain_structural_baseline:
+                raise CelIntegrityError("Recovery baseline would remove previously sealed MRZ authority")
             _write_state(cursor, capture, instrument, revision, evidence, previous["lifecycle_id"],
                          previous, previous["occurred_at"], {"reason": "absent from canonical replay"}, [],
                          "partial" if baseline else "prospective", retract=True)

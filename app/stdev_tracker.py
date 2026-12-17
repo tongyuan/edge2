@@ -6,7 +6,7 @@ from fractions import Fraction
 from psycopg2.extras import RealDictCursor
 
 from app.db import transaction
-from app.stdev_evidence import TIMEFRAMES, _half_quantum, zone_for
+from app.stdev_evidence import TIMEFRAMES, _half_quantum, sealed_receipt_scope, zone_for
 
 
 def _bounds(price, eqm, sd, supplied):
@@ -95,18 +95,17 @@ class StdevTracker:
         if not event_ids:
             return {}
         if cursor is None:
-            with transaction(self.database_url) as connection, connection.cursor(cursor_factory=RealDictCursor) as own_cursor:
+            with transaction(self.database_url, evidence_read=True) as connection, connection.cursor(cursor_factory=RealDictCursor) as own_cursor:
                 return self._receipts(event_ids, checkpoint=checkpoint, cutoff=cutoff, cursor=own_cursor)
         if checkpoint:
-            scope = "JOIN cel_publication p USING (capture_id) WHERE p.epoch_id=%s AND p.publication_no<=%s"
-            params = (checkpoint.epoch_id, checkpoint.publication_no)
+            scope, params = sealed_receipt_scope(checkpoint.epoch_id, checkpoint.publication_no)
         else:
-            scope = "WHERE r.first_known_at<=%s"
+            scope = "WHERE s.first_known_at<=%s"
             params = (cutoff,)
         cursor.execute(f"""
-            SELECT r.event_id, r.methodology, r.evidence_version, r.reference_policy, r.first_known_at, r.timeframes
-            FROM stdev_observation_receipt r {scope} AND r.event_id=ANY(%s)
-            ORDER BY r.id
+            SELECT s.event_id, s.methodology, s.evidence_version, s.reference_policy, s.first_known_at, s.timeframes
+            FROM stdev_observation_receipt s {scope} AND s.event_id=ANY(%s)
+            ORDER BY s.id
         """, (*params, event_ids))
         receipts = defaultdict(list)
         for row in cursor.fetchall():

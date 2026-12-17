@@ -11,7 +11,7 @@ from uuid import uuid4
 from psycopg2.extras import RealDictCursor
 
 from app.cel_capture import capture_revision, open_capture, writer_epoch
-from app.db import connect, transaction
+from app.db import connect_evidence, transaction
 from app.domain import ActiveMRZ, MRZEventType, MRZTransition, Observation, ReplayResult
 from app.repository import (
     EdgeRepository,
@@ -60,7 +60,7 @@ class DerivedStateReconciler:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     def dry_run(self, symbols: Sequence[str] | None = None) -> dict[str, Any]:
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -100,17 +100,27 @@ class DerivedStateReconciler:
                 for report in reports:
                     if report["result"] == RESULT_NO_CHANGE:
                         continue
+                    if report.get("recovery_reconciliation_hold"):
+                        raise ReconciliationError("A recovered history requires a separately approved structural correction")
                     snapshot = self._read_symbol(cursor, report["symbol"])
                     replay = replay_symbol(
                         snapshot.observations,
                         promoted_activation=snapshot.promoted_activation,
                     )
+                    from app.dhr_replay import pending_sources, preserve_decisions, witnesses
+                    pins = witnesses(cursor, snapshot.symbol)
+                    if pins is not None:
+                        if pending_sources(cursor, snapshot.symbol):
+                            raise ReconciliationError("Wait for committed recovery evidence to seal")
+                        replay, held = preserve_decisions(cursor, replay, snapshot.events, pins)
+                        if held or len(replay.transitions) != len(snapshot.events):
+                            raise ReconciliationError("A recovered history requires a separately approved structural correction")
                     try:
                         self.repository._replace_derived_state(cursor, replay)
-                        if epoch and writer_epoch(cursor, symbol):
+                        if epoch and writer_epoch(cursor, snapshot.symbol):
                             if capture is None:
                                 capture = open_capture(cursor, epoch, "reconcile", f"reconcile:{uuid4()}")
-                            cursor.execute("SELECT * FROM operator_mrz_promotions WHERE symbol = %s", (symbol,))
+                            cursor.execute("SELECT * FROM operator_mrz_promotions WHERE symbol = %s", (snapshot.symbol,))
                             capture_revision(cursor, capture, report["symbol"], snapshot.observations, replay,
                                              cursor.fetchone())
                     except Exception as exc:
@@ -173,15 +183,18 @@ class DerivedStateReconciler:
         reports = []
         for symbol in self._symbol_names(cursor, symbols):
             snapshot = self._read_symbol(cursor, symbol)
-            reports.append(
-                compare_derived_state(
-                    snapshot,
-                    replay_symbol(
-                        snapshot.observations,
-                        promoted_activation=snapshot.promoted_activation,
-                    ),
-                )
-            )
+            replay = replay_symbol(snapshot.observations, promoted_activation=snapshot.promoted_activation)
+            from app.dhr_replay import preserve_decisions, witnesses
+            pins = witnesses(cursor, symbol)
+            held = False
+            if pins is not None:
+                replay, held = preserve_decisions(cursor, replay, snapshot.events, pins)
+                held = held or len(replay.transitions) != len(snapshot.events)
+            report = compare_derived_state(snapshot, replay)
+            if held:
+                report["recovery_reconciliation_hold"] = True
+                report["result"] = RESULT_RECONCILIATION_REQUIRED
+            reports.append(report)
         return reports
 
     @staticmethod

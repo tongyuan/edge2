@@ -86,6 +86,9 @@ test("the timeline preserves original Near Miss evidence and distinguishes pivot
   assert.equal(investigation.filtered(result.rows, "NM")[0].deviation_pct, "1.21");
   assert.equal(investigation.filtered(result.rows, "HL").length, 0);
   assert.equal(investigation.filtered(result.rows, "HH").length, 1);
+  const confirmation = { evidenceId: trigger.evidence_id, versionId: trigger.version_id };
+  assert.equal(investigation.resolve(result, { development: "confirmed", ...confirmation }).stateKey, "selected");
+  assert.equal(investigation.resolve(result, { development: "absent", ...confirmation }), null);
   assert.equal(investigation.filtered(result.rows, "BUY").length, 2);
   assert.equal(investigation.filtered(result.rows, "key").length, result.rows.length - 1);
 });

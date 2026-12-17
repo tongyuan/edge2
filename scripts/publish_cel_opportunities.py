@@ -26,13 +26,13 @@ HEALTH_MAX_AGE = 40
 
 def project_notifications(service: NotificationService, *, managed: bool, recover: bool = False) -> bool:
     try:
-        ids = service.repository.reconcile_mss_notifications()
+        service.repository.reconcile_mss_notifications()
         if managed:
             # The application still delivers the original event types. Retry
             # one durable MSS delivery between publication cycles.
             service.dispatch_pending(event_type="MSS", limit=1)
         else:
-            service.dispatch_pending(None if recover else ids)
+            service.dispatch_pending(event_type=None if recover else "MSS")
     except Exception:
         LOGGER.exception("Unable to project or deliver sealed MSS notifications")
         return False

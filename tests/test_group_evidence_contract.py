@@ -80,7 +80,7 @@ class GroupEvidenceContractTests(unittest.TestCase):
 
     def test_group_radar_exposes_approved_columns_and_scoped_evidence_drawer(self) -> None:
         for label in ("Group", "Members", "IPDA Breadth (P / E / D)", "Location Flow",
-                      "Migration Structure", "Structure Breadth", "Opportunity Breadth", "Tracker Events", "View"):
+                      "Migration Structure", "Structure Breadth", "MSS Bias Breadth", "Tracker Events", "View"):
             self.assertIn(label, RADAR)
         self.assertIn('["NM", "ACT", "MRZ", "SD", "MSS"]', RADAR)
         self.assertIn('record.group_ids.includes(String(groupId))', RADAR)
@@ -150,17 +150,15 @@ class GroupEvidenceContractTests(unittest.TestCase):
         render_all = workspace_js.split("function renderAll()", 1)[1].split("async function initialize()", 1)[0]
         self.assertNotIn("renderWatchlists", render_all)
 
-    def test_radar_integration_assets_share_a_fresh_cache_version(self) -> None:
-        self.assertRegex(HTML, r'/static/interface-foundation\.js\?v=[^"]+')
-        radar_version = re.search(r'/static/group-radar\.js\?v=([^"]+)', HTML)
-        self.assertIsNotNone(radar_version)
-        self.assertRegex(HTML, r'/static/group-radar\.css\?v=[^"]+')
+    def test_radar_integration_assets_are_versioned_and_loaded_in_order(self) -> None:
+        for asset in ("interface-foundation.js", "group-radar.js", "group-radar.css", "group-evidence.js",
+                      "workspace.css", "chart-viewport.js", "workspace.js"):
+            with self.subTest(asset=asset):
+                self.assertRegex(HTML, rf'/static/{re.escape(asset)}\?v=[^"]+"')
         self.assertLess(HTML.index('/static/interface-foundation.js'), HTML.index('/static/group-evidence.js'))
-        self.assertIn('/static/workspace.css?v=', HTML)
-        self.assertIn(f'/static/group-evidence.js?v={radar_version[1]}"', HTML)
-        self.assertIn('/static/chart-viewport.js?v=', HTML)
+        self.assertLess(HTML.index('/static/group-radar.js'), HTML.index('/static/group-evidence.js'))
+        self.assertLess(HTML.index('/static/group-evidence.js'), HTML.index('/static/workspace.js'))
         self.assertNotIn('#radarAlertsButton', JS)
-        self.assertIn('/static/workspace.js?v=', HTML)
 
     def test_radar_coverage_diagnostics_stay_in_evidence_context(self) -> None:
         summary = RADAR.split("function summaryPanels(", 1)[1].split("function ", 1)[0]

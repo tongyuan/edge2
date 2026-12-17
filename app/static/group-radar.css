@@ -231,3 +231,16 @@
 .radar3-mss-control { padding: 2px 7px; min-height: 26px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: inherit; font-size: .72rem; font-weight: 700; }
 .radar3-mss-control:not(:disabled) { cursor: pointer; }
 .radar3-mss-control:not(:disabled):hover, .radar3-mss-control[aria-expanded=true] { border-color: currentColor; }
+:is(.radar3-tracker.is-badge, .radar3-mss-control).radar-mss-badge {
+  background: var(--tone);
+  color: #071822;
+  font-weight: 750;
+  white-space: nowrap;
+}
+.radar-mss-buy { --mss-row-tone: var(--radar-green); }
+.radar-mss-sell { --mss-row-tone: var(--radar-red); }
+.radar-mss-mixed { --mss-row-tone: var(--radar-slate); }
+.radar3-results-table tbody :is(.radar-mss-buy, .radar-mss-sell, .radar-mss-mixed),
+.radar3-results-table tbody :is(.radar-mss-buy, .radar-mss-sell, .radar-mss-mixed):hover {
+  background: color-mix(in srgb, var(--mss-row-tone) 8%, var(--radar-surface));
+}

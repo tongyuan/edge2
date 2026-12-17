@@ -406,15 +406,16 @@ def create_app(
 
         for transition in outcome.triggered_transitions:
             log_transition(transition)
-        background_tasks.add_task(run_notification_trigger, notification_service, payload.event_id)
+        if not outcome.reconciliation_hold and not outcome.recovered_source:
+            background_tasks.add_task(run_notification_trigger, notification_service, payload.event_id)
         stdev = {}
-        if enriched:
+        if enriched and not outcome.recovered_source:
             try:
                 # Keep supplementary decimals exact without changing the existing canonical JSON parser.
                 exact = json.loads(raw_body, parse_float=Decimal, parse_constant=Decimal)["htf_sd"]
                 stdev = {"stdev": stdev_repository.record(
                     payload, exact, received_at,
-                    on_live_receipt=None if outcome.duplicate else notification_repository.queue_live_stdev,
+                    on_live_receipt=None if outcome.duplicate or outcome.reconciliation_hold else notification_repository.queue_live_stdev,
                 )}
             except ObservationIdentityConflict:
                 return JSONResponse(
@@ -452,7 +453,8 @@ def create_app(
         )
         return JSONResponse({
             "ok": True, "accepted": True, "duplicate": False,
-            "event_id": outcome.event_id, "symbol": outcome.symbol, "state": detail, **stdev,
+            "event_id": outcome.event_id, "symbol": outcome.symbol, "state": detail,
+            **({"reconciliation_hold": True} if outcome.reconciliation_hold else {}), **stdev,
         }, status_code=201)
 
     @application.post("/api/tradedesk/lifecycle")
@@ -1371,7 +1373,14 @@ def create_app(
         return JSONResponse(unified_mss_response(symbol), headers={"Cache-Control": "no-store"})
 
     @application.get("/api/mss-intelligence/{symbol}/events/{mss_id}")
-    def unified_mss_event(symbol: str, mss_id: UUID, checkpoint: Literal["latest"] = Query("latest")) -> JSONResponse:
+    def unified_mss_event(symbol: str, mss_id: UUID, checkpoint: str = Query("latest")) -> JSONResponse:
+        if checkpoint != "latest":
+            from app.unified_mss_notifications import notification_event
+
+            result = notification_event(evidence_ledger(), symbol, mss_id, checkpoint)
+            if result is None:
+                raise HTTPException(status_code=404, detail="mss_event_not_found")
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
         result = unified_mss_response(symbol)
         event = next((item for item in result["mss_history"] if item["mss_id"] == str(mss_id)), None)
         if event is None:

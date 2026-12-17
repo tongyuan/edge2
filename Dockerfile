@@ -8,8 +8,8 @@ WORKDIR /app
 
 RUN groupadd --system edge2 && useradd --system --gid edge2 --home-dir /app edge2
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt constraints-schema-034.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints-schema-034.txt
 
 COPY app ./app
 COPY migrations ./migrations

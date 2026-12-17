@@ -67,7 +67,7 @@ def chain_problem(row, previous, position):
     return None
 
 
-def scan_mss(symbol, instrument_id, rows, *, verified=(), blocked_anchors=frozenset()):
+def scan_mss(symbol, instrument_id, rows, *, verified=(), blocked_anchors=frozenset(), require_published=False):
     """Replay strictly preceding prefixes using the canonical pivot classifier."""
     prefix = []
     positions = {}
@@ -88,6 +88,9 @@ def scan_mss(symbol, instrument_id, rows, *, verified=(), blocked_anchors=frozen
             break
         if current["event_type"] == "ROUTE_CHANGED":
             continue
+        if require_published and not current.get("version_id"):
+            reasons.add("unpublished_notification_reference")
+            break
         origin_key = (current["event_type"], current["trigger_event_id"])
         if origin_key in seen_origins:
             reasons.add("ambiguous_migration_identity")
@@ -248,9 +251,11 @@ def replay_opportunities(states, events):
 
 
 def project_instrument(symbol, instrument_id, rows, *, verified=(), blocked_anchors=frozenset(),
-                       limitations=(), operational=None, operational_coverage=None, include_regime=False):
+                       limitations=(), operational=None, operational_coverage=None, include_regime=False,
+                       require_published=False):
     events, usable_states, reasons, unresolved, retained = scan_mss(
         symbol, instrument_id, rows if instrument_id else (), verified=verified, blocked_anchors=blocked_anchors,
+        require_published=require_published,
     )
     history, candidate = replay_opportunities(usable_states, events)
     # A regime is withheld for chain/pivot ambiguity. The operational
@@ -366,7 +371,7 @@ class UnifiedMssEvidence:
                 return {**meta, **evaluations[symbol]}
             return {**meta, **aggregate_groups(groups, evaluations, window, activity_as_of or current["evaluated_at"])}
 
-    def project(self, cursor, sealed, scope, symbols, *, include_regime=False):
+    def project(self, cursor, sealed, scope, symbols, *, include_regime=False, notification_cutoff=None):
         checkpoint = sealed.checkpoint
         operational = sealed._evaluations(cursor, scope, symbols)
         ids = [row["canonical_instrument_id"] for row in operational.values() if row["canonical_instrument_id"]]
@@ -424,8 +429,11 @@ class UnifiedMssEvidence:
                    JOIN cel_publication p USING(capture_id)
                    WHERE v.evidence_id=a.evidence_id AND v.epoch_id=a.epoch_id AND p.publication_no<=%s
                    ORDER BY p.publication_no DESC LIMIT 1
-               ) pinned ON TRUE WHERE m.symbol=ANY(%s) ORDER BY m.symbol,m.sequence""",
-            (checkpoint.epoch_id, checkpoint.publication_no, symbols),
+               ) pinned ON TRUE WHERE m.symbol=ANY(%s)
+                 AND (%s::timestamptz IS NULL OR (o.received_at <= %s AND m.created_at <= %s))
+               ORDER BY m.symbol,m.sequence""",
+            (checkpoint.epoch_id, checkpoint.publication_no, symbols,
+             notification_cutoff, notification_cutoff, notification_cutoff),
         )
         histories = defaultdict(list)
         for row in cursor.fetchall():
@@ -445,5 +453,6 @@ class UnifiedMssEvidence:
                 symbol, instrument, rows, verified=verified[symbol], blocked_anchors=blocked[symbol],
                 limitations=limitations, operational=state["current_opportunity"], operational_coverage=state["coverage"],
                 include_regime=include_regime,
+                require_published=notification_cutoff is not None,
             )
         return result

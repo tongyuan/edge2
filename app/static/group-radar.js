@@ -151,6 +151,30 @@
     return counts;
   }
 
+  function mssRowTone(counts) {
+    if (counts.BUY && counts.SELL) return "radar-mss-mixed";
+    if (counts.BUY) return "radar-mss-buy";
+    if (counts.SELL) return "radar-mss-sell";
+    return "";
+  }
+
+  function mssBadges(count, signals, options, groupId, symbol) {
+    const scope = { type: "tracker", category: "MSS", groupId, ...(symbol && { symbol }) };
+    const base = `tracker:${groupId}${symbol ? `:${symbol}` : ""}:MSS`;
+    if (!count) return [trackerButton("MSS", count, null, base, true)];
+    return directions.filter((direction) => signals[direction]).map((direction) => {
+      const arrow = direction === "BUY" ? "↑" : "↓";
+      const control = button(`${arrow} ${direction} ${signals[direction]}`,
+        `radar3-tracker is-badge radar-mss-badge tone-${direction.toLowerCase()}`,
+        () => options.onDrawer({ ...scope, direction }), `${base}:${direction}`);
+      control.setAttribute("aria-haspopup", "dialog");
+      control.setAttribute("aria-expanded", String(options.drawer?.type === scope.type
+        && options.drawer.category === scope.category && options.drawer.groupId === groupId
+        && (options.drawer.symbol || null) === (symbol || null) && options.drawer.direction === direction));
+      return control;
+    });
+  }
+
   function verifiedCoverage(coverage) {
     return (coverage?.verified_active || 0) + (coverage?.verified_inactive || 0);
   }
@@ -273,7 +297,7 @@
       const signals = element("div", "radar3-mss-signals");
       for (const direction of directions) {
         signals.append(control(direction, `${direction} ${overview.radar_mss.signalCounts[direction]}`,
-          `tone-${direction.toLowerCase()}`));
+          `radar-mss-badge tone-${direction.toLowerCase()}`));
       }
       tile.append(signals);
     }
@@ -459,8 +483,8 @@
     });
     head.append(heading);
     const body = element("tbody", "");
-    rows.forEach(({ cells, id, expansion }) => {
-      const row = element("tr", "");
+    rows.forEach(({ cells, id, expansion, rowTone }) => {
+      const row = element("tr", rowTone || "");
       if (id != null) row.dataset.groupId = id;
       cells.forEach((value, index) => {
         const cell = element("td", "");
@@ -515,6 +539,7 @@
       const records = categories.flatMap((category) => trackers[category].filter((item) => item.symbol === symbol));
       return { ...member, symbol, instrumentId: development?.instrument_id || evaluation?.canonical_instrument_id,
         development: development?.latest, opportunity: evaluation?.current_opportunity?.direction,
+        mssSignals: mssDirectionCounts(trackers.MSS.filter((item) => item.symbol === symbol)),
         recent: [member?.latest_activity_at, ...records.map((item) => item.occurred_at)].filter(Boolean).sort().at(-1),
         counts: Object.fromEntries(categories.map((category) => {
           if (category === "SD") return [category, stdevScope(overview, groupId, symbol)?.count ?? null];
@@ -599,9 +624,12 @@
       const opened = options.drawer?.type === "tracker" && options.drawer.symbol === member.symbol
         && options.drawer.groupId === String(group.id);
       const badges = element("div", "radar3-badges");
-      for (const category of categories) badges.append(trackerButton(category, member.counts[category],
-        () => options.onDrawer({ type: "tracker", groupId: String(group.id), symbol: member.symbol, category }),
-        `tracker:${group.id}:${member.symbol}:${category}`, true, opened && options.drawer.category === category));
+      for (const category of categories) {
+        if (category === "MSS") badges.append(...mssBadges(member.counts.MSS, member.mssSignals, options, String(group.id), member.symbol));
+        else badges.append(trackerButton(category, member.counts[category],
+          () => options.onDrawer({ type: "tracker", groupId: String(group.id), symbol: member.symbol, category }),
+          `tracker:${group.id}:${member.symbol}:${category}`, true, opened && options.drawer.category === category));
+      }
       const open = element("a", "radar3-link", "Open →");
       open.href = ui.symbolPath(member.symbol, { tab: "map", group: group.id, window: options.window, instrument_id: member.instrumentId });
       open.setAttribute("aria-label", `Open ${member.symbol}`);
@@ -616,7 +644,7 @@
         link.title = `Inspect transition · migration #${transition.commencement.sequence}`;
         structure.replaceChildren(link);
       }
-      return { cells: [element("strong", "", member.symbol), location, structure,
+      return { rowTone: mssRowTone(member.mssSignals), cells: [element("strong", "", member.symbol), location, structure,
         development ? element("span", `radar3-breadth-pill tone-${development.toLowerCase()}`, development) : null,
         member.opportunity ? button(biasLabels[member.opportunity],
           `radar3-breadth-pill tone-${member.opportunity.toLowerCase()}`,
@@ -664,8 +692,10 @@
         breadth.append(pill);
       }
       const badges = element("div", "radar3-badges");
+      const signals = mssDirectionCounts(trackerRows(overview, "MSS", group.id));
       for (const category of categories) {
-        badges.append(trackerButton(category, trackerCount(overview, category, group.id),
+        if (category === "MSS") badges.append(...mssBadges(trackerCount(overview, category, group.id), signals, options, String(group.id)));
+        else badges.append(trackerButton(category, trackerCount(overview, category, group.id),
           () => options.onDrawer({ type: "tracker", category, groupId: String(group.id) }),
           `tracker:${group.id}:${category}`, true, options.drawer?.category === category && options.drawer.groupId === String(group.id)));
       }
@@ -674,7 +704,7 @@
       view.setAttribute("aria-label", `${expanded ? "Collapse" : "View"} ${group.name} members`);
       view.setAttribute("aria-expanded", String(expanded));
       if (expanded) view.setAttribute("aria-controls", "radarGroupMembers");
-      return { id: group.id, expansion: expanded ? memberWorkspace(overview, options, group) : null, cells: [element("strong", "", group.name), group.membership_total.toString(),
+      return { id: group.id, rowTone: mssRowTone(signals), expansion: expanded ? memberWorkspace(overview, options, group) : null, cells: [element("strong", "", group.name), group.membership_total.toString(),
         distribution(ipdaCounts(group), ipdaLabels), flowMetric.childElementCount ? flowMetric : null, distribution(migrationCounts(group), migrationLabels),
         structure.childElementCount ? structure : null, breadth.childElementCount ? breadth : null, badges, view] };
     });
@@ -986,12 +1016,6 @@
         element("span", "", `Previous reference · ${event.previous.type} ${event.previous.midpoint}`),
         element("span", "", `Migration Structure · ${locationLabel(member.migration_structure)}`),
         element("span", "", member.groups.map((item) => item.name).join(", ")), element("span", "", provenance));
-      if (event.pivot.version_id !== event.confirmation.version_id) {
-        const pivot = element("a", "radar3-link", "Open pivot anchor");
-        pivot.href = ui.symbolPath(member.symbol, { group: groupId, window: options.window,
-          instrument_id: member.instrument_id, ...event.pivot });
-        card.append(pivot);
-      }
       if (member.earlier.length) {
         const context = element("details", "radar3-structure-history");
         context.append(element("summary", "", `Earlier confirmed developments (${member.earlier.length})`));

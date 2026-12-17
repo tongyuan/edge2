@@ -744,6 +744,16 @@
     };
     const pinned = (checkpoint, legacy) => checkpoint ? `?${new URLSearchParams({ checkpoint })}`
       : legacy ? `?${new URLSearchParams({ as_known_at: legacy })}` : "";
+    const notifiedMss = async (checkpoint, signal) => {
+      const event = context.get("event");
+      if (!checkpoint || !event?.startsWith("mss:")) return null;
+      const receipt = await get(`${mssPath}/events/${encodeURIComponent(event.slice(4))}${pinned(checkpoint)}`, signal, true);
+      const proof = receipt?.event;
+      if (receipt?.source_checkpoint !== checkpoint || proof?.symbol !== symbol
+        || proof?.mss_id !== event.slice(4) || proof.event_type !== context.get("event_kind")
+        || proof.canonical_instrument_id !== context.get("instrument_id")) return null;
+      return { symbol, canonical_instrument_id: proof.canonical_instrument_id, mss_history: [proof] };
+    };
     try {
       if (chartOnly && live) {
         const eventId = context.get("event");
@@ -783,7 +793,8 @@
         const eventId = context.get("event");
         const [history, intelligence, mss, sealed] = await Promise.all([
           get(`${path}/history${suffix}`), get(`${path}/structural-intelligence${suffix}`),
-          !checkpoint && !legacy && eventId?.startsWith("mss:") ? get(mssPath, request.signal, true) : null,
+          !checkpoint && !legacy && eventId?.startsWith("mss:") ? get(mssPath, request.signal, true)
+            : notifiedMss(checkpoint, request.signal),
           checkpoint && eventId?.startsWith("mss:") ? get(`${path}/opportunity-evidence${suffix}`, request.signal, true) : null,
         ]);
         if (request.signal.aborted) return;
@@ -791,8 +802,7 @@
         panel.hidden = false;
         status.hidden = true;
         renderSymbolHistory(history, symbol, { intelligence, legacyTime: legacy });
-        const events = mss ? api.unifiedMssRows(mss, history.states || [])
-          : sealed ? api.create({ symbol }, history, sealed).mss : [];
+        const events = mss || sealed ? api.create({ symbol }, history, sealed, null, mss).mss : [];
         const selected = events.find((event) => event.canonical_event_id === eventId);
         if (selected) globalObject.edgeMigrationPath.showInvestigationSelection(selected, false);
         return;
@@ -822,10 +832,11 @@
           if (!checkpoint && !boundary) throw new Error("The native evidence cutoff is unavailable.");
           const suffix = pinned(checkpoint, boundary);
           seal = checkpoint;
-          [history, intelligence, opportunity] = await Promise.all([
+          [history, intelligence, opportunity, unifiedMss] = await Promise.all([
             get(`${path}/history${suffix}`, signal),
             get(`${path}/structural-intelligence${suffix}`, signal),
             seal ? get(`${path}/opportunity-evidence${pinned(seal)}`, signal, true) : null,
+            notifiedMss(checkpoint, signal),
           ]);
         }
         requireScope(checkpoint, [detail, history, intelligence]);
@@ -855,7 +866,7 @@
         const requested = ["event", "evidence_id", "version_id", "development"].some((item) => context.has(item))
           ? { event: context.get("event"), kind: context.get("event_kind"), development: context.get("development"),
               evidenceId: context.get("evidence_id"), versionId: context.get("version_id") } : null;
-        if ((requested?.evidenceId || requested?.versionId) && checkpoint
+        if (!requested?.development && (requested?.evidenceId || requested?.versionId) && checkpoint
           && !["BULLISH_MSS", "BEARISH_MSS"].includes(requested.kind) && !api.resolve(model, requested)) {
           const refParams = new URLSearchParams({ checkpoint });
           if (requested.evidenceId) refParams.set("evidence_id", requested.evidenceId);

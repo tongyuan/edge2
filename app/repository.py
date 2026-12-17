@@ -23,7 +23,7 @@ from app.concentration import (
     evaluate_concentration,
 )
 from app.cel_capture import capture_revision, open_capture, writer_epoch
-from app.db import connect, transaction
+from app.db import connect_evidence, transaction
 from app.domain import (
     ActivationSource,
     ActiveMRZ,
@@ -103,6 +103,8 @@ class IngestionOutcome:
     symbol: str
     replay: ReplayResult | None
     triggered_transitions: tuple[MRZTransition, ...]
+    reconciliation_hold: bool = False
+    recovered_source: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,6 +718,7 @@ class EdgeRepository:
                             WHERE singleton = TRUE
                             """
                         )
+                    from app.dhr_capture import is_recovered
                     return IngestionOutcome(
                         accepted=False,
                         duplicate=True,
@@ -723,6 +726,7 @@ class EdgeRepository:
                         symbol=payload.symbol,
                         replay=None,
                         triggered_transitions=(),
+                        recovered_source=is_recovered(cursor, payload.event_id),
                     )
 
                 cursor.execute(
@@ -786,25 +790,52 @@ class EdgeRepository:
                     symbol_observations,
                     promoted_activation=promoted_activation,
                 )
-                self._replace_derived_state(cursor, replay)
+                held = False
                 if epoch and not historical_recovery:
+                    from app.dhr_replay import pending_sources, preserve_decisions, witnesses
+                    pins = witnesses(cursor, payload.symbol)
+                    if pins is not None:
+                        unpublished = pending_sources(cursor, payload.symbol)
+                        if unpublished:
+                            replay = replay_symbol(tuple(obs for obs in symbol_observations if obs.event_id not in unpublished),
+                                                   promoted_activation=promoted_activation)
+                        cursor.execute("SELECT * FROM mrz_events WHERE symbol=%s ORDER BY sequence", (payload.symbol,))
+                        stored = cursor.fetchall()
+                        replay, held = preserve_decisions(cursor, replay, stored, pins)
+                        # Late evidence cannot introduce a historical trigger without reconciliation.
+                        known = {row["event_key"] for row in stored}
+                        held = held or any(
+                            t.event_key not in known and t.trigger_event_id != payload.event_id
+                            for t in replay.transitions
+                        )
+                if held:
+                    from app.dhr_capture import stage_observation_revision
+                    cursor.execute("SELECT instrument_id FROM cel_instrument WHERE symbol=%s", (payload.symbol,))
+                    instrument = cursor.fetchone()["instrument_id"]
+                    capture = open_capture(cursor, epoch, "reconcile", f"dhr-hold:{payload.event_id}")
+                    stage_observation_revision(cursor, capture, instrument, payload.symbol, symbol_observations,
+                                               [payload.event_id])
+                else:
+                    self._replace_derived_state(cursor, replay)
+                if epoch and not historical_recovery and not held:
                     origin = "forward" if replay.latest_observation.event_id == payload.event_id else "late"
                     capture = open_capture(cursor, epoch, origin, f"observation:{payload.event_id}")
                     capture_revision(cursor, capture, payload.symbol, symbol_observations, replay, promotion,
                                      accepted_observation_id=payload.event_id)
-                self._record_structural_development(
-                    cursor,
-                    symbol=payload.symbol,
-                    source_trigger_event_id=payload.event_id,
-                    historical_recovery=historical_recovery,
-                )
-                self._sync_near_miss_episodes(
-                    cursor,
-                    symbol=payload.symbol,
-                    trigger_event_id=payload.event_id,
-                    was_active=was_active,
-                    historical_recovery=historical_recovery,
-                )
+                if not held:
+                    self._record_structural_development(
+                        cursor,
+                        symbol=payload.symbol,
+                        source_trigger_event_id=payload.event_id,
+                        historical_recovery=historical_recovery,
+                    )
+                    self._sync_near_miss_episodes(
+                        cursor,
+                        symbol=payload.symbol,
+                        trigger_event_id=payload.event_id,
+                        was_active=was_active,
+                        historical_recovery=historical_recovery,
+                    )
                 if not historical_recovery:
                     cursor.execute(
                         """
@@ -818,7 +849,7 @@ class EdgeRepository:
                 triggered = tuple(
                     transition
                     for transition in replay.transitions
-                    if transition.trigger_event_id == payload.event_id
+                    if not held and transition.trigger_event_id == payload.event_id
                 )
                 return IngestionOutcome(
                     accepted=True,
@@ -827,6 +858,7 @@ class EdgeRepository:
                     symbol=payload.symbol,
                     replay=replay,
                     triggered_transitions=triggered,
+                    reconciliation_hold=held,
                 )
 
     @staticmethod
@@ -1106,7 +1138,7 @@ class EdgeRepository:
         duration = LOCATION_HISTORY_WINDOWS.get(window)
         if duration is None:
             raise ValueError("Unsupported transition review window")
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -2503,9 +2535,12 @@ class EdgeRepository:
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
             ("CURRENT_PRODUCTION_NEAR_MISS_EPISODES",),
         )
+        from app.dhr_capture import enabled
+
+        source = "dhr_read.observations" if enabled(cursor) else "public.observations"
         cursor.execute(
-            """
-            SELECT * FROM observations
+            f"""
+            SELECT * FROM {source}
             WHERE schema_version = '4.3'
               AND (NOT %s OR symbol = %s)
             ORDER BY symbol ASC, route ASC,
@@ -2761,7 +2796,7 @@ class EdgeRepository:
 
     def symbol_detail(self, symbol: str) -> dict[str, Any] | None:
         normalized = normalize_symbol(symbol)
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
@@ -2882,7 +2917,7 @@ class EdgeRepository:
         params = {"symbol": normalized, "cutoff": as_known_at}
         owns_connection = connection is None
         if owns_connection:
-            connection = connect(self.database_url)
+            connection = connect_evidence(self.database_url)
         try:
             if owns_connection:
                 connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
@@ -3066,7 +3101,7 @@ class EdgeRepository:
 
     def schema_43_observations(self) -> tuple[Observation, ...]:
         """Return the complete canonical sample for read-only diagnostics."""
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True)
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -3103,7 +3138,7 @@ class EdgeRepository:
         )
         owns_connection = connection is None
         if owns_connection:
-            connection = connect(self.database_url)
+            connection = connect_evidence(self.database_url)
         try:
             if owns_connection:
                 connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
@@ -3245,7 +3280,7 @@ class EdgeRepository:
         tuple[Mapping[str, Any], ...],
     ]:
         """Return one current snapshot for feasibility, history and promotion."""
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -3297,7 +3332,7 @@ class EdgeRepository:
         dict[str, dict[str, Any]],
     ]:
         """Return one consistent read-only snapshot for post-activation diagnostics."""
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(
                 readonly=True,
@@ -3383,7 +3418,7 @@ class EdgeRepository:
 
     def location_migration_tendency(self) -> dict[str, dict[str, Any]]:
         """Return aggregates and their canonical migration evidence records."""
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True)
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -3484,7 +3519,7 @@ class EdgeRepository:
             raise ValueError(f"Unsupported group-evidence window: {window}")
         owns_connection = connection is None
         if owns_connection:
-            connection = connect(self.database_url)
+            connection = connect_evidence(self.database_url)
         try:
             if owns_connection:
                 connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
@@ -3850,7 +3885,7 @@ class EdgeRepository:
         cutoff = as_known_at or datetime.now(timezone.utc)
         owns_connection = connection is None
         if owns_connection:
-            connection = connect(self.database_url)
+            connection = connect_evidence(self.database_url)
         try:
             if owns_connection:
                 connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
@@ -3891,7 +3926,7 @@ class EdgeRepository:
     def saved_groups(self, *, connection=None) -> list[dict[str, Any]]:
         owns_connection = connection is None
         if owns_connection:
-            connection = connect(self.database_url)
+            connection = connect_evidence(self.database_url)
         try:
             if owns_connection:
                 connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
@@ -3910,7 +3945,7 @@ class EdgeRepository:
 
     def get_instrument_taxonomy(self, symbol: str) -> dict[str, Any] | None:
         normalized = normalize_symbol(symbol)
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True)
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -3929,7 +3964,7 @@ class EdgeRepository:
             connection.close()
 
     def list_instrument_taxonomy(self) -> list[dict[str, Any]]:
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True)
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -3983,7 +4018,7 @@ class EdgeRepository:
                 return instrument_taxonomy_payload(row) if row else None
 
     def count_incomplete_taxonomy_records(self) -> int:
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True)
             with connection.cursor() as cursor:
@@ -4071,7 +4106,7 @@ class EdgeRepository:
 
     def saved_group_report(self, group_id: int) -> dict[str, Any] | None:
         """Return a current cohort snapshot without creating group-owned analytics."""
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -4187,7 +4222,7 @@ class EdgeRepository:
 
     def saved_group_migration_path(self, group_id: int) -> dict[str, Any] | None:
         """Read the current canonical authority chain using domain chronology."""
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -4288,7 +4323,7 @@ class EdgeRepository:
             raise ValueError(f"Unsupported location-history window: {window}")
         current_at = now or datetime.now(timezone.utc)
         comparison_at = current_at - duration
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
@@ -4363,7 +4398,7 @@ class EdgeRepository:
             connection.close()
 
     def symbols(self) -> list[dict[str, Any]]:
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
@@ -4527,7 +4562,7 @@ class EdgeRepository:
             connection.close()
 
     def health(self) -> dict[str, Any]:
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute("SELECT 1 AS ok")
@@ -4555,7 +4590,7 @@ class EdgeRepository:
 
     def audit_events(self, symbol: str) -> list[dict[str, Any]]:
         normalized = normalize_symbol(symbol)
-        connection = connect(self.database_url)
+        connection = connect_evidence(self.database_url)
         try:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(

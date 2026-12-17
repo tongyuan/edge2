@@ -55,7 +55,7 @@ def build_push_destination(
         context = event_context or {}
         try:
             kind = {"BUY": "BULLISH_MSS", "SELL": "BEARISH_MSS"}[context["mss_opportunity"]]
-            event = f"mss:{UUID(str(context['mss_id']))}"
+            event = f"mss:{UUID(str(context.get('unified_mss_id') or context['mss_id']))}"
             instrument = str(UUID(str(context["mss_instrument_id"])))
             epoch = UUID(str(context["mss_epoch_id"]))
             publication = int(context["mss_publication_no"])
@@ -733,7 +733,7 @@ class NotificationRepository:
         if trigger_event_id is not None:
             authority_query += " AND e.trigger_event_id = %s"
             parameters = (trigger_event_id,)
-        authority_query += " ON CONFLICT (source_event_key) DO NOTHING RETURNING id"
+
 
         near_miss_query = """
             INSERT INTO web_push_notifications (
@@ -775,14 +775,11 @@ class NotificationRepository:
                 supporting_observation_count,
                 candidate_timestamp,
                 TRUE
-            FROM current_production_near_miss_episodes
+            FROM current_production_near_miss_episodes AS episode
             WHERE deliverable = TRUE
         """
         if trigger_event_id is not None:
             near_miss_query += " AND source_trigger_event_id = %s"
-        near_miss_query += (
-            " ON CONFLICT (source_event_key) DO NOTHING RETURNING id"
-        )
 
         development_query = """
             INSERT INTO web_push_notifications (
@@ -813,16 +810,20 @@ class NotificationRepository:
         """
         if trigger_event_id is not None:
             development_query += " AND development.source_trigger_event_id = %s"
-        development_query += " ON CONFLICT (source_event_key) DO NOTHING RETURNING id"
 
         with transaction(self.database_url) as connection:
             with connection.cursor() as cursor:
-                cursor.execute(authority_query, parameters)
-                notification_ids = [int(row[0]) for row in cursor.fetchall()]
-                cursor.execute(near_miss_query, parameters)
-                notification_ids.extend(int(row[0]) for row in cursor.fetchall())
-                cursor.execute(development_query, parameters)
-                notification_ids.extend(int(row[0]) for row in cursor.fetchall())
+                from app.dhr_capture import enabled, not_recovered_source
+
+                active_dhr = enabled(cursor)
+                notification_ids = []
+                for query, column in ((authority_query, "e.trigger_event_id"),
+                                      (near_miss_query, "episode.source_trigger_event_id"),
+                                      (development_query, "development.source_trigger_event_id")):
+                    if active_dhr:
+                        query += not_recovered_source(column)
+                    cursor.execute(query + " ON CONFLICT (source_event_key) DO NOTHING RETURNING id", parameters)
+                    notification_ids.extend(int(row[0]) for row in cursor.fetchall())
                 return notification_ids
 
     def queue_live_stdev(self, cursor, observation, receipt, receipts, ingress_at) -> None:
@@ -878,11 +879,18 @@ class NotificationRepository:
         )
 
     def reconcile_mss_notifications(self) -> list[int]:
-        """Project committed, prospectively opted-in MSS into the shared queue."""
+        """Retain the legacy queue path on schemas preceding unified alert eligibility."""
         with transaction(self.database_url) as connection:
             with connection.cursor() as cursor:
+                from app.dhr_capture import enabled, not_recovered_source
+                from app.unified_mss_notifications import enabled as unified_enabled
+
+                if unified_enabled(cursor):
+                    return []
+
+                source = not_recovered_source("observation.event_id") if enabled(cursor) else ""
                 cursor.execute(
-                    """
+                    f"""
                     INSERT INTO web_push_notifications (
                         source_event_key, source_trigger_event_id, event_type, symbol,
                         structural_location, activated_at, occurred_at, created_at,
@@ -922,6 +930,7 @@ class NotificationRepository:
                           SELECT 1 FROM web_push_notifications AS queued
                           WHERE queued.source_event_key = 'mss:' || shift.pivot_id
                       )
+                    {source}
                     ON CONFLICT (source_event_key) DO NOTHING
                     RETURNING id
                     """

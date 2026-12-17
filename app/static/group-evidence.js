@@ -599,7 +599,10 @@
     state.drawerSnapshot = null;
     render();
     const triggers = globalObject.document.querySelectorAll("[data-radar-trigger]");
-    Array.from(triggers).find((control) => control.dataset.radarTrigger === key)?.focus({ preventScroll: true });
+    const directionKey = drawer.category === "MSS" && ["BUY", "SELL"].includes(drawer.direction)
+      ? `${key}:${drawer.direction}` : key;
+    (Array.from(triggers).find((control) => control.dataset.radarTrigger === directionKey)
+      || Array.from(triggers).find((control) => control.dataset.radarTrigger === key))?.focus({ preventScroll: true });
     globalObject.scrollTo({ top: scrollTop, behavior: "instant" });
   }
 

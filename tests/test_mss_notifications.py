@@ -14,6 +14,7 @@ from app.notifications import (
     NotificationService,
     PushSubscriptionPayload,
 )
+from app.unified_mss_notifications import notification_event
 from tests import test_cel_pivots as lineage
 from tests.test_cel_opportunities import BEARISH, BULLISH
 from tests.test_notifications import PRIVATE_KEY, PUBLIC_KEY, RecordingSender, SUBSCRIPTION
@@ -98,9 +99,12 @@ class MssNotificationTests(unittest.TestCase):
         self.assertEqual(item["symbol"], "QAUP")
         self.assertFalse(item["is_read"])
         self.assertEqual(item["body"], "Broken LH 185.15 · BUY · Deep Discount")
-        self.assertEqual(parse_qs(urlsplit(item["destination"]).query)["checkpoint"], [buy["checkpoint"]])
-        self.assertEqual(parse_qs(urlsplit(item["destination"]).query)["event_kind"], ["BULLISH_MSS"])
-        self.assertEqual(item["occurred_at"], buy["occurred_at"])
+        query = parse_qs(urlsplit(item["destination"]).query)
+        self.assertEqual(query["checkpoint"], [buy["checkpoint"]])
+        self.assertEqual(query["event_kind"], ["BULLISH_MSS"])
+        proof = notification_event(self.fixture.ledger, "QAUP", query["event"][0][4:], buy["checkpoint"])
+        self.assertEqual(proof["event"]["provenance"]["basis"], "sealed_proof")
+        self.assertEqual(datetime.fromisoformat(item["occurred_at"]), datetime.fromisoformat(buy["occurred_at"]))
         self.assertNotIn("route_owner", item)
         self.assertNotIn("mrz_lower", item)
         self.assertNotIn("mss_broken_pivot_price", item)
@@ -109,20 +113,18 @@ class MssNotificationTests(unittest.TestCase):
         self.assertEqual(json.loads(sender.calls[0]["data"]), json.loads(sender.calls[2]["data"]))
         self.prefs(True)
         service.recover()
-        self.assertEqual(len(sender.calls), 5)
-        item = next(item for item in self.notifications.inbox()["items"] if item["symbol"] == "QACLOSED")
-        self.assertEqual(item["body"], "Broken HL 117.50 · SELL · Deep Discount")
-        self.assertEqual(parse_qs(urlsplit(item["destination"]).query)["checkpoint"], [sell["checkpoint"]])
-        self.assertEqual(parse_qs(urlsplit(item["destination"]).query)["event_kind"], ["BEARISH_MSS"])
+        self.assertEqual(len(sender.calls), 3)
+        self.assertEqual(sell["direction"], "SELL")
+        self.assertEqual([row["symbol"] for row in self.notifications.inbox()["items"]
+                          if row["event_type"] == "MSS"], ["QAUP"])
         unread = self.notifications.inbox()["unread_count"]
-        self.assertEqual(item["occurred_at"], sell["occurred_at"])
         self.assertTrue(self.notifications.mark_read_by_source_event_key(item["source_event_key"]))
         self.assertEqual(self.notifications.inbox()["unread_count"], unread - 1)
         self.assertTrue(self.notifications.dismiss(item["id"]))
         service.recover()
         self.assertEqual([item["symbol"] for item in self.notifications.inbox()["items"]
-                          if item["event_type"] == "MSS"], ["QAUP"])
-        self.assertEqual(len(sender.calls), 5)
+                          if item["event_type"] == "MSS"], [])
+        self.assertEqual(len(sender.calls), 3)
 
     def test_opt_in_excludes_prior_and_delayed_events_and_allows_same_direction_refresh(self):
         self.series("QAUP", BULLISH, live=False)
@@ -132,7 +134,7 @@ class MssNotificationTests(unittest.TestCase):
         self.series("QALATE", (*BEARISH, 112), live=False)
         self.assertEqual(self.notifications.reconcile_mss_notifications(), [])
         self.series("QAUP", (200, 165, 185, 167, 205), start=7)
-        self.assertEqual(len(self.notifications.reconcile_mss_notifications()), 1)
+        self.assertEqual(self.notifications.reconcile_mss_notifications(), [])
         self.assertEqual(self.notifications.inbox()["items"][0]["broken_pivot_price"], "185.15")
         self.prefs(False)
         self.prefs(True)
@@ -144,7 +146,7 @@ class MssNotificationTests(unittest.TestCase):
         self.prefs(True)
         self.assertEqual(self.notifications.reconcile_mss_notifications(), [])
         first = self.block("QAINDEPENDENT", 6, 112)
-        self.assertEqual(len(self.notifications.reconcile_mss_notifications()), 1)
+        self.assertEqual(sum(row["event_type"] == "MSS" for row in self.notifications.inbox()["items"]), 1)
         late = payload(90, "120", symbol="QAINDEPENDENT", ipda_high="1000")
         late = late.model_copy(update={"observed_at": BASE_TIME + timedelta(seconds=16.5)})
         self.fixture.repository.ingest(late, Decimal("0.01"))
@@ -153,8 +155,8 @@ class MssNotificationTests(unittest.TestCase):
         self.assertEqual(reader.symbol("QAINDEPENDENT")["coverage"]["status"], "reconciliation")
         self.assertEqual(self.notifications.reconcile_mss_notifications(), [])
         self.series("QAINDEPENDENT", (160, 125, 170, 110), start=7)
-        self.assertEqual(len(self.notifications.reconcile_mss_notifications()), 1)
-        items = self.notifications.inbox()["items"]
+        self.assertEqual(self.notifications.reconcile_mss_notifications(), [])
+        items = [row for row in self.notifications.inbox()["items"] if row["event_type"] == "MSS"]
         self.assertEqual([item["opportunity"] for item in items], ["SELL", "SELL"])
         self.assertNotEqual(items[0]["event_id"], items[1]["event_id"])
         self.assertEqual(len(OpportunityEvidence(self.fixture.ledger, first)

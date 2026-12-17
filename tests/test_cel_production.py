@@ -23,9 +23,11 @@ class ProductionCelAccessTests(unittest.TestCase):
             "APP_ENV": "production", "DATABASE_URL": "postgresql://unused",
             "WEBHOOK_SECRET": "webhook-test", "EDGE2_CEL_REPLAY_ENABLED": "true",
             "EDGE2_CEL_PUBLISHER_ENABLED": "true", "EDGE2_OPERATOR_PASSWORD": "operator-test",
+            "EDGE2_MIGRATION_REGIME_CANDIDATE": "true",
         }
         with patch.dict(os.environ, env, clear=True):
             self.assertTrue(Settings.from_env().production_cel_reads)
+            self.assertTrue(Settings.from_env().migration_regime_candidate)
         for variable, value in (
             ("EDGE2_OPERATOR_PASSWORD", ""), ("EDGE2_OPERATOR_PASSWORD", "webhook-test"),
             ("REQUIRE_WEBHOOK_SECRET", "false"), ("EDGE2_CEL_REPLAY_ENABLED", "false"),
@@ -33,6 +35,20 @@ class ProductionCelAccessTests(unittest.TestCase):
             with self.subTest(variable=variable, value=value), patch.dict(os.environ, {**env, variable: value}, clear=True):
                 with self.assertRaises(ValueError):
                     Settings.from_env()
+
+    def test_opted_in_migration_regime_preserves_operator_and_cel_gates(self):
+        path = "/api/mss-intelligence/BTCUSDT"
+        settings = replace(PRODUCTION, migration_regime_candidate=True)
+        with patch("app.api.UnifiedMssEvidence") as reader:
+            client = TestClient(create_app(settings))
+            self.assertEqual(client.get(path).status_code, 401)
+            reader.assert_not_called()
+            reader.return_value.read.return_value = {"migration_regime": {"code": "descending"}}
+            self.assertEqual(client.get(path, auth=AUTH).json()["migration_regime"]["code"], "descending")
+            self.assertTrue(reader.return_value.read.call_args.kwargs["include_regime"])
+            gated = TestClient(create_app(replace(settings, cel_replay_enabled=False, cel_publisher_enabled=False)))
+            self.assertEqual(gated.get(path, auth=AUTH).status_code, 404)
+            self.assertEqual(reader.call_count, 1)
 
     def test_public_and_webhook_credentials_do_not_open_operator_evidence(self):
         client = TestClient(create_app(PRODUCTION))

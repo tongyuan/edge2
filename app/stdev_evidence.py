@@ -28,6 +28,17 @@ class ObservationIdentityConflict(ValueError):
     """A duplicate ID names different canonical observation fields."""
 
 
+def sealed_receipt_scope(epoch_id, publication_no):
+    return """JOIN cel_publication p USING (capture_id)
+        WHERE ((p.epoch_id=%s AND p.publication_no<=%s) OR EXISTS (
+            SELECT 1 FROM cel_capture c JOIN cel_revision r USING (capture_id)
+            JOIN cel_version v ON v.epoch_id=r.epoch_id AND v.instrument_id=r.instrument_id AND v.revision_no=r.revision_no
+            JOIN cel_baseline_ref b ON b.version_id=v.version_id
+            WHERE c.capture_id=s.capture_id AND c.origin='recovery'
+              AND v.observation_event_id=s.event_id AND b.epoch_id=%s
+        ))""", (epoch_id, publication_no, epoch_id)
+
+
 def zone_for(value: Decimal) -> str:
     bands = min(int(abs(value)), 4) if abs(value) < 4 else 4
     return ZONES[4 - bands if value < 0 else 5 + bands]
@@ -177,6 +188,10 @@ class StdevEvidenceRepository:
                     if on_live_receipt:
                         on_live_receipt(cursor, base, item, prior, received_at)
                     return _diagnostics(item["timeframes"], duplicate=True)
+            if recovery_capture_id is None:
+                from app.dhr_capture import is_recovered
+                if is_recovered(cursor, observation.event_id):
+                    raise ObservationIdentityConflict("Recovered source supplement differs from its immutable receipt")
             timeframes = validate_evidence(value, base["observed_at"], base["observation_price"])
             for tf, result in timeframes.items():
                 authority = next((r for r in prior if r["timeframes"][tf]["status"] in {"VALID", "UNAVAILABLE"}), None)
@@ -212,7 +227,7 @@ class StdevEvidenceRepository:
         """Return scoped receipts and the first usable decision per timeframe."""
         if checkpoint is not None and as_known_at is not None:
             raise ValueError("Choose a CEL checkpoint or a native cutoff")
-        with transaction(self.database_url) as connection:
+        with transaction(self.database_url, evidence_read=True) as connection:
             connection.set_session(readonly=True, isolation_level="REPEATABLE READ")
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 if checkpoint is not None:
@@ -220,9 +235,9 @@ class StdevEvidenceRepository:
                                    (checkpoint.epoch_id, checkpoint.publication_no))
                     if cursor.fetchone() is None:
                         raise KeyError("Unknown CEL checkpoint")
-                    query = """JOIN cel_publication p USING (capture_id)
-                               WHERE s.event_id=%s AND p.epoch_id=%s AND p.publication_no<=%s"""
-                    params = (event_id, checkpoint.epoch_id, checkpoint.publication_no)
+                    scope, boundary = sealed_receipt_scope(checkpoint.epoch_id, checkpoint.publication_no)
+                    query = scope + " AND s.event_id=%s"
+                    params = (*boundary, event_id)
                 else:
                     if as_known_at is not None and as_known_at.utcoffset() is None:
                         raise ValueError("Native evidence cutoff must include a timezone")
