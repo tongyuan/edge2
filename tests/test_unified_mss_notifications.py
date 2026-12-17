@@ -64,6 +64,8 @@ class UnifiedMssNotificationTests(unittest.TestCase):
         from app.repository import EdgeRepository
 
         with transaction(self.url) as conn, conn.cursor() as cursor:
+            # Fixture reset only. Subsequent writes use all CEL guards.
+            cursor.execute("SET LOCAL session_replication_role = replica")
             cursor.execute("TRUNCATE cel_epoch, cel_instrument RESTART IDENTITY CASCADE")
         clean(self.url)
         self.repo = EdgeRepository(self.url)

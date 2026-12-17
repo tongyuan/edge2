@@ -781,7 +781,38 @@ class NotificationRepository:
         if trigger_event_id is not None:
             near_miss_query += " AND source_trigger_event_id = %s"
 
-        development_query = """
+        with transaction(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                from app.dhr_capture import enabled, not_recovered_source
+
+                active_dhr = enabled(cursor)
+                notification_ids = []
+                for query, column in ((authority_query, "e.trigger_event_id"),
+                                      (near_miss_query, "episode.source_trigger_event_id")):
+                    if active_dhr:
+                        query += not_recovered_source(column)
+                    cursor.execute(query + " ON CONFLICT (source_event_key) DO NOTHING RETURNING id", parameters)
+                    notification_ids.extend(int(row[0]) for row in cursor.fetchall())
+                notification_ids.extend(self._reconcile_structural_developments(
+                    cursor, trigger_event_id=trigger_event_id, active_dhr=active_dhr,
+                ))
+                return notification_ids
+
+    def reconcile_sealed_structural_developments(self) -> list[int]:
+        from app.dhr_capture import enabled
+
+        with transaction(self.database_url) as connection, connection.cursor() as cursor:
+            return self._reconcile_structural_developments(
+                cursor, active_dhr=enabled(cursor), sealed_only=True,
+            )
+
+    @staticmethod
+    def _reconcile_structural_developments(
+        cursor, *, active_dhr: bool, sealed_only: bool = False, trigger_event_id: str | None = None,
+    ) -> list[int]:
+        from app.dhr_capture import not_recovered_source
+
+        query = """
             INSERT INTO web_push_notifications (
                 source_event_key, source_trigger_event_id, event_type,
                 symbol, route_owner, structural_location,
@@ -807,24 +838,38 @@ class NotificationRepository:
             INNER JOIN mrz_events AS pivot
               ON pivot.event_key = development.pivot_event_key
             WHERE development.live_eligible = TRUE
+              AND NOT EXISTS (
+                  SELECT 1 FROM web_push_notifications existing
+                  WHERE existing.source_event_key = development.development_key
+              )
+              AND (
+                  (development.detector_version = 'SI-1.0.0' AND NOT %s)
+                  OR (development.detector_version = 'SI-1.1.0'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM structural_development_alert_release release
+                          JOIN cel_capture capture
+                            ON capture.operation_key = 'observation:' || development.source_trigger_event_id
+                           AND capture.origin = 'forward'
+                          JOIN cel_publication publication USING (epoch_id, capture_id)
+                          JOIN cel_revision revision USING (epoch_id, capture_id)
+                          JOIN cel_instrument instrument USING (instrument_id)
+                          WHERE release.singleton AND release.available
+                            AND release.detector_version = development.detector_version
+                            AND development.maturity = 'confirmed'
+                            AND development.first_known_time >= release.live_after
+                            AND instrument.symbol = development.symbol
+                      ))
+              )
         """
         if trigger_event_id is not None:
-            development_query += " AND development.source_trigger_event_id = %s"
+            query += " AND development.source_trigger_event_id = %s"
 
-        with transaction(self.database_url) as connection:
-            with connection.cursor() as cursor:
-                from app.dhr_capture import enabled, not_recovered_source
-
-                active_dhr = enabled(cursor)
-                notification_ids = []
-                for query, column in ((authority_query, "e.trigger_event_id"),
-                                      (near_miss_query, "episode.source_trigger_event_id"),
-                                      (development_query, "development.source_trigger_event_id")):
-                    if active_dhr:
-                        query += not_recovered_source(column)
-                    cursor.execute(query + " ON CONFLICT (source_event_key) DO NOTHING RETURNING id", parameters)
-                    notification_ids.extend(int(row[0]) for row in cursor.fetchall())
-                return notification_ids
+        if active_dhr:
+            query += not_recovered_source("development.source_trigger_event_id")
+        parameters = (sealed_only,) if trigger_event_id is None else (sealed_only, trigger_event_id)
+        cursor.execute(query + " ON CONFLICT (source_event_key) DO NOTHING RETURNING id", parameters)
+        return [int(row[0]) for row in cursor.fetchall()]
 
     def queue_live_stdev(self, cursor, observation, receipt, receipts, ingress_at) -> None:
         """Freeze live eligibility with the receipt, before the normal outbox sweep."""

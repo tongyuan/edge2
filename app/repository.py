@@ -817,6 +817,7 @@ class EdgeRepository:
                                                [payload.event_id])
                 else:
                     self._replace_derived_state(cursor, replay)
+                origin = None
                 if epoch and not historical_recovery and not held:
                     origin = "forward" if replay.latest_observation.event_id == payload.event_id else "late"
                     capture = open_capture(cursor, epoch, origin, f"observation:{payload.event_id}")
@@ -827,7 +828,7 @@ class EdgeRepository:
                         cursor,
                         symbol=payload.symbol,
                         source_trigger_event_id=payload.event_id,
-                        historical_recovery=historical_recovery,
+                        capture_origin=origin,
                     )
                     self._sync_near_miss_episodes(
                         cursor,
@@ -917,7 +918,7 @@ class EdgeRepository:
         *,
         symbol: str,
         source_trigger_event_id: str,
-        historical_recovery: bool = False,
+        capture_origin: str | None = None,
     ) -> None:
         """Record derived evidence with a versioned, first-known release gate."""
         cursor.execute(
@@ -925,7 +926,7 @@ class EdgeRepository:
             SELECT
                 event.event_key, event.sequence, event.event_type,
                 event.symbol, event.route_owner, event.occurred_at,
-                event.created_at AS first_known_at,
+                event.trigger_event_id, event.created_at AS first_known_at,
                 event.new_core_mrz_lower, event.new_core_mrz_upper,
                 event.new_core_mrz_midpoint,
                 trigger.observation_price_tick AS instrument_tick
@@ -944,8 +945,19 @@ class EdgeRepository:
             return
         current = classify_structural_history(rows)
         previous = classify_structural_history(rows[:-1]) if len(rows) > 1 else None
-        development = meaningful_development(previous, current)
-        if development is None:
+        latest = meaningful_development(previous, current)
+        # The display can prefer a developing pivot over a turn confirmed by
+        # the same migration. Preserve the display record and record that turn.
+        last_state = rows[-1]
+        confirmed = next((
+            pivot for pivot in reversed(current["pivots"])
+            if pivot["type"] in {"HH", "HL", "LH", "LL"}
+            and pivot["supporting_event_ids"][-1] == last_state["event_key"]
+        ), None)
+        developments = {
+            item["development_id"]: item for item in (latest, confirmed) if item
+        }
+        if not developments:
             return
         cursor.execute(
             """
@@ -955,16 +967,31 @@ class EdgeRepository:
             """
         )
         release = cursor.fetchone()
-        first_known = datetime.fromisoformat(
-            str(development["first_known_time"]).replace("Z", "+00:00")
-        )
-        live_eligible = bool(
-            not historical_recovery
-            and release
-            and release["available"]
-            and str(release["detector_version"]) == str(current["detector_version"])
-            and first_known >= release["live_after"]
-        )
+        for development in developments.values():
+            first_known = datetime.fromisoformat(
+                str(development["first_known_time"]).replace("Z", "+00:00")
+            )
+            # Both market time and first-known time must cross the cutoff.
+            # A spool drain cannot turn an older webhook into a live alert.
+            live_eligible = bool(
+                capture_origin == "forward"
+                and development["maturity"] == "confirmed"
+                and last_state["trigger_event_id"] == source_trigger_event_id
+                and development["supporting_event_ids"][-1] == last_state["event_key"]
+                and release
+                and release["available"]
+                and release["detector_version"] == current["detector_version"]
+                and last_state["occurred_at"] >= release["live_after"]
+                and first_known >= release["live_after"]
+            )
+            EdgeRepository._persist_structural_development(
+                cursor, symbol, source_trigger_event_id, current, development, live_eligible,
+            )
+
+    @staticmethod
+    def _persist_structural_development(
+        cursor, symbol, source_trigger_event_id, current, development, live_eligible,
+    ) -> None:
         cursor.execute(
             """
             INSERT INTO structural_developments (

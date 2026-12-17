@@ -183,7 +183,11 @@ class LegacyStructuralTransitionRetirementTests(unittest.TestCase):
                     self.insert_parameters = parameters
 
             def fetchall(self):
-                return xcuusd_history()
+                return [
+                    {**row, "trigger_event_id": f"trigger-{row['sequence']}",
+                     "occurred_at": datetime.fromisoformat(row["occurred_at"])}
+                    for row in xcuusd_history()
+                ]
 
             def fetchone(self):
                 return {
@@ -197,6 +201,7 @@ class LegacyStructuralTransitionRetirementTests(unittest.TestCase):
             stale_release,
             symbol="XCUUSD",
             source_trigger_event_id="trigger-7",
+            capture_origin="forward",
         )
         self.assertIsNotNone(stale_release.insert_parameters)
         self.assertFalse(stale_release.insert_parameters[-1])
@@ -206,8 +211,22 @@ class LegacyStructuralTransitionRetirementTests(unittest.TestCase):
             current_release,
             symbol="XCUUSD",
             source_trigger_event_id="trigger-7",
+            capture_origin="forward",
         )
         self.assertTrue(current_release.insert_parameters[-1])
+
+        for origin, trigger in (
+            (None, "trigger-7"),  # Historical recovery has no forward capture.
+            ("late", "trigger-7"),
+            ("reconcile", "trigger-7"),
+            ("forward", "unrelated-trigger"),
+        ):
+            with self.subTest(origin=origin, trigger=trigger):
+                cursor = Cursor(DETECTOR_VERSION)
+                EdgeRepository._record_structural_development(
+                    cursor, symbol="XCUUSD", source_trigger_event_id=trigger, capture_origin=origin,
+                )
+                self.assertFalse(cursor.insert_parameters[-1])
 
     def test_opposite_activation_keeps_only_independent_mrz_notification(self) -> None:
         self.activate_opposite_route()
