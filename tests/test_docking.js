@@ -75,6 +75,10 @@ assert.equal(
   "migration docking preserves the viewport and selected canonical state",
 );
 
+const modes = new URL(docking.dockUrl("migration-path", {symbol: "XAUUSD", priceZoom: 2, mssMode: "intact"}), global.location.origin);
+assert.equal(modes.searchParams.get("mss_mode"), "intact");
+assert.equal(modes.searchParams.get("migration_price_zoom"), "2");
+
 const checkpoint = "08dfd61d-fe91-44ce-9b15-eb23a7a770e1:3";
 for (const feature of ["opportunity-map", "migration-path"]) {
   const url = new URL(docking.dockUrl(feature, { symbol: "XCUUSD", checkpoint }), "https://edge.example");

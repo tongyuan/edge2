@@ -480,8 +480,8 @@
       context.beginPath();
       context.moveTo(px, py - 7); context.lineTo(px + 7, py); context.lineTo(px, py + 7);
       context.lineTo(px - 7, py); context.closePath();
-      context.fillStyle = "#bc76f5"; context.fill();
-      context.strokeStyle = item.direction === "SELL" ? "#ff727d" : "#31ebbc";
+      context.fillStyle = item.isInvalidation ? "#ffc45c" : item.validity === "INVALIDATED" ? "#6f597e" : "#bc76f5"; context.fill();
+      context.strokeStyle = item.isInvalidation ? "#ffdf94" : item.direction === "SELL" ? "#ff727d" : "#31ebbc";
       context.lineWidth = selected(item) ? 3 : 1.5; context.stroke();
       pointHits.unshift({ x: px, y: py, radius: 9, item });
     });
@@ -542,7 +542,7 @@
     [
       ["btd", "BTD observation"], ["str", "STR observation"],
       ["mrz", "MRZ zone"], ["near", "Near Miss candidate"],
-      ...(options.investigation || options.docked ? [["mss", "MSS"]] : []),
+      ...(options.investigation || options.docked ? [["mss", "MSS"], ["mss-invalidated", "Invalidated MSS"], ["mss-invalidation", "Invalidation"]] : []),
       ...(options.stdev ? [["stdev-btd", "BTD STDEV"], ["stdev-str", "STR STDEV"]] : []),
     ].forEach(([tone, label]) => {
       const item = node("span", tone);
@@ -1304,8 +1304,8 @@
       summary.append(node("p", "", breadth?.evaluated
         ? `Structure Breadth · ${["HH", "HL", "LH", "LL"].map((key) => `${key} ${breadth.counts[key]}`).join(" · ")}`
         : "Structure Breadth · Unavailable"),
-      node("p", "", coverage ? `Opportunities Now · BUY ${opportunities.opportunity_counts.BUY} · SELL ${opportunities.opportunity_counts.SELL}`
-        : "Opportunities Now · Unavailable"));
+      node("p", "", coverage ? `Intact MSS Breadth · Bullish ${(opportunities.intact_symbol_counts || opportunities.opportunity_counts).BUY} · Bearish ${(opportunities.intact_symbol_counts || opportunities.opportunity_counts).SELL}`
+        : "Intact MSS Breadth · Unavailable"));
       section.append(summary);
     }
     const grid = node("div", "group-evolution-grid");
@@ -1697,8 +1697,7 @@
         current: frame.model.current, historical: frame.scope !== currentCursor,
         onCurrent: () => updateSelection(frame.model.current, { explicit: true }),
         copySelected: mapping?.copy, mappingZone: mapping?.zone,
-        relatedMss: event?.lifecycle && frame.currentMss?.current_opportunity?.opportunity_id === event.lifecycle.opportunity_id
-          ? frame.model.mss.filter((row) => row.lifecycle?.opportunity_id === event.lifecycle.opportunity_id) : [],
+        relatedMss: event?.mss_id ? frame.model.mss.filter(row => row.mss_id === event.mss_id && row.canonical_event_id !== event.canonical_event_id) : [],
         onSelect: state.selectInvestigation,
         unavailable: unavailable || (event?.retainedEvidence ? "Selected evidence retained from the earlier evaluation." : null)
           || (event && ((event.category === "MSS" && (!event.stateKey || !event.brokenStateKey || !event.previousStateKey))

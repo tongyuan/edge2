@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 
 from app.cel_pivots import IneligibleCrossing, PivotJournal
-from app.unified_mss import aggregate_groups, project_instrument, replay_opportunities, scan_mss
+from app.unified_mss import aggregate_mss_groups, aggregate_groups, project_instrument, replay_opportunities, scan_mss
 
 
 START = datetime(2026, 10, 1, tzinfo=timezone.utc)
@@ -135,7 +135,7 @@ class UnifiedMssTests(TestCase):
         equality[5]["occurred_at"] = equality[4]["occurred_at"]
         result = project_instrument("FIX", "instrument", equality)
         self.assertIn("ambiguous_migration_order", result["coverage"]["reasons"])
-        self.assertIsNone(result["current_opportunity"])
+        self.assertEqual(sum(result["intact_counts"].values()), 0)
 
     def test_a_complete_bearish_invalidation_and_no_revival(self):
         rows = migration_rows([2600, 2445, 2398, "2493.72", 2510, 2460])
@@ -180,13 +180,13 @@ class UnifiedMssTests(TestCase):
         rows = migration_rows([110, 100, 120, 105, 115, 100, 108, 99, 120, 105, 122, 98])
         before_fresh = project_instrument("FIX", "instrument", rows[:8])
         self.assertEqual([e["trigger"]["sequence"] for e in before_fresh["mss_history"]], [6])
-        self.assertIsNone(before_fresh["current_opportunity"])
+        self.assertEqual(sum(before_fresh["intact_counts"].values()), 0)
         all_rows = project_instrument("FIX", "instrument", rows)
         bearish = [e for e in all_rows["mss_history"] if e["direction"] == "SELL"]
         self.assertEqual([e["trigger"]["sequence"] for e in bearish], [6, 12])
         self.assertEqual(bearish[0]["broken_pivot"]["midpoint"], bearish[1]["broken_pivot"]["midpoint"])
         self.assertNotEqual(bearish[0]["broken_pivot"]["trigger_origin"], bearish[1]["broken_pivot"]["trigger_origin"])
-        self.assertEqual(all_rows["current_opportunity"]["commenced_at"], rows[11]["occurred_at"].isoformat())
+        self.assertEqual(all_rows["intact_mss"][-1]["occurred_at"], rows[11]["occurred_at"].isoformat())
 
     def test_live_sealed_gate_rejects_a_recross_without_importing_historical_consumption(self):
         rows = migration_rows([110, 100, 120, 105, 115, 100, 108, 99])
@@ -226,11 +226,11 @@ class UnifiedMssTests(TestCase):
         groups = [{"id": 1, "name": "A", "member_symbols": ["FIX"]},
                   {"id": 2, "name": "B", "member_symbols": ["FIX", "FIX"]}]
         for age, expected in [(0, 1), (150, 0)]:
-            payload = aggregate_groups(groups, {"FIX": result}, "5D", rows[-1]["occurred_at"] + timedelta(days=age))
-            self.assertEqual(payload["sell_unique_symbols"], 1)
-            self.assertEqual(payload["sell_groups"], 2)
-            self.assertEqual(payload["mss_count"], expected)
-        self.assertEqual(result["current_opportunity"]["intact_support_count"], 1)
+            payload = aggregate_mss_groups(groups, {"FIX": result}, "5D", rows[-1]["occurred_at"] + timedelta(days=age))
+            self.assertEqual(payload["intact_unique_symbols"]["SELL"], 1)
+            self.assertEqual(payload["intact_groups"]["SELL"], 2)
+            self.assertEqual(payload["tracker_total"], expected)
+        self.assertEqual(sum(result["intact_counts"].values()), 1)
 
     def test_exact_support_invalidation_and_ordinary_price_does_not_invalidate(self):
         rows = migration_rows([110, 105, "109.999", "110.001"])
@@ -267,8 +267,8 @@ class UnifiedMssTests(TestCase):
         self.assertEqual(authoritative["broken_pivot"]["trigger_origin"], "older-anchor")
         self.assertEqual(authoritative["provenance"]["sealed_proof"], competing["proof"])
         self.assertEqual(len(conflict["unresolved"]), 1)
-        self.assertIsNone(conflict["current_opportunity"])
+        self.assertEqual(sum(conflict["intact_counts"].values()), 0)
         hold = project_instrument("FIX", "instrument", rows, blocked_anchors={rows[3]["trigger_event_id"]})
         self.assertEqual(hold["mss_history"], [])
         self.assertEqual(len(hold["unresolved"]), 1)
-        self.assertIsNone(hold["current_opportunity"])
+        self.assertEqual(sum(hold["intact_counts"].values()), 0)

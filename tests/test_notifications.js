@@ -106,7 +106,7 @@ async function testGrantedPermissionPath() {
     navigatorObject: {
       serviceWorker: {
         async register(url, options) {
-          assert.equal(url, "/service-worker.js?v=stdev-notifications-20261203");
+          assert.equal(url, "/service-worker.js?v=independent-mss-1");
           assert.deepEqual(options, { scope: "/" });
           return registration;
         },
@@ -400,6 +400,15 @@ async function testServiceWorkerPushAndClick() {
   const landing = new URL(opened[3]);
   assert.equal(landing.searchParams.get("event"), `mss:${pivot}`);
   assert.equal(landing.searchParams.get("checkpoint"), checkpoint);
+  const invalidationEvent = `mss-invalidation:${pivot}`;
+  const invalidationPath = `/mrz/symbols?${new URLSearchParams({symbol: "QACLOSED", tab: "map", event: invalidationEvent, event_kind: "BEARISH_MSS_INVALIDATED", checkpoint, instrument_id: instrument})}`;
+  const invalidation = await push({event_type: "MSS_INVALIDATED", event_id: invalidationEvent, source_event_key: invalidationEvent,
+    title: "QACLOSED · Bearish MSS Invalidated", destination: invalidationPath});
+  assert.equal(invalidation.options.data.destination, invalidationPath);
+  assert.equal(invalidation.options.tag, `edge-mrz:${invalidationEvent}`);
+  assert.notEqual(invalidation.options.tag, mss.options.tag);
+  assert.equal(safeNotificationPath(invalidationPath, "https://edge.example.test", true), invalidationPath);
+  assert.equal(safeNotificationPath(invalidationPath.replace("BEARISH_MSS_INVALIDATED", "BEARISH_MSS"), "https://edge.example.test", true), "/");
   const stdevEvent = "stdev:qa-observation";
   const cutoff = "2026-12-03T00:15:01.123456Z";
   const stdevPath = "/mrz/symbols?" + new URLSearchParams({

@@ -241,7 +241,12 @@ def read_plan(settings, batch, isolated):
 
 def inventory(cursor):
     rows = {}
-    for table in (*STABLE, *APPEND):
+    cursor.execute("""SELECT name FROM unnest(ARRAY[
+        'unified_mss_notification_cutover','unified_mss_notification_eligibility',
+        'mss_invalidation_notification_cutover','mss_invalidation_notification_eligibility'
+        ]) name WHERE to_regclass('public.' || name) IS NOT NULL""")
+    stable_notifications = [row["name"] for row in cursor.fetchall()]
+    for table in (*STABLE, *stable_notifications, *APPEND):
         cursor.execute(sql.SQL("SELECT to_jsonb(t)::text AS row FROM {} AS t").format(sql.Identifier(table)))
         rows[table] = Counter(sha256(item["row"].encode()).hexdigest() for item in cursor)
     return rows
@@ -382,7 +387,7 @@ def assert_safe_rehearsal(settings, cursor, target):
 def intelligence_snapshot(settings, batch, evaluated_at):
     from app.cel_opportunities import OpportunityEvidence
     from app.structure_breadth import CATEGORIES, StructureBreadth
-    from app.unified_mss import UnifiedMssEvidence, aggregate_groups
+    from app.unified_mss import UnifiedMssEvidence, aggregate_mss_groups
 
     ledger = CanonicalEvidenceLedger(settings.database_url)
     with ledger._read() as cursor:
@@ -392,9 +397,9 @@ def intelligence_snapshot(settings, batch, evaluated_at):
         cursor.execute("SELECT id, name, member_symbols FROM saved_symbol_groups ORDER BY id")
         groups = cursor.fetchall()
         symbols = sorted(set(batch.symbols).union(normalize_symbol(s) for group in groups for s in group["member_symbols"]))
-        canonical = UnifiedMssEvidence(ledger).project(cursor, sealed, sealed._scope(cursor), symbols, include_regime=True)
+        canonical = UnifiedMssEvidence(ledger).project(cursor, sealed, sealed._scope(cursor), symbols, include_regime=True, as_of=evaluated_at)
         state_digest = digest({symbol: {key: data[key] for key in (
-            "migration_regime", "mss_history", "opportunity_history", "current_opportunity",
+            "migration_regime", "mss_history", "invalidation_events", "intact_counts",
         )} for symbol, data in canonical.items()})
         breadth = StructureBreadth(ledger, checkpoint, live=True).read(evaluated_at, cursor=cursor)["windows"]
         classified = {window: {scope: {kind: summary["contributors"][kind] for kind in CATEGORIES}
@@ -403,7 +408,7 @@ def intelligence_snapshot(settings, batch, evaluated_at):
         return {"intelligence_sha256": state_digest, "structural_contributors_sha256": digest(classified),
                 "structure_breadth": {window: {"all": data["summary"], "groups": data["groups"]}
                                       for window, data in breadth.items()},
-                "mss_and_current_opportunities": {window: aggregate_groups(groups, canonical, window, evaluated_at)
+                "mss_and_current_opportunities": {window: aggregate_mss_groups(groups, canonical, window, evaluated_at)
                                                   for window in breadth}}
 
 

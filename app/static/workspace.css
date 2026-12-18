@@ -296,7 +296,7 @@ body[data-chart-only="migration-path"] .symbol-detail-grid { display: block; }
 body[data-chart-only="migration-path"] .migration-path-panel { min-height: calc(100dvh - 16px); }
 .migration-path-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 18px; border-bottom: 1px solid var(--line-soft); }
 .migration-path-heading > div { display: flex; align-items: center; gap: 16px; }
-.migration-path-heading > div:first-child { min-width: 0; }.migration-path-heading h2 { white-space: nowrap; }.migration-path-heading .chart-workspace-controls { flex: 0 0 auto; flex-wrap: nowrap; gap: 5px; }.migration-path-heading .chart-workspace-controls .quiet-button, .migration-path-heading .dock-icon-button { width: 32px; min-width: 32px; min-height: 30px; padding: 0; }
+.migration-path-heading > div:first-child { min-width: 0; }.migration-path-heading h2 { white-space: nowrap; }.migration-path-heading .chart-workspace-controls { flex: 0 1 auto; flex-wrap: wrap; flex-direction: row; max-width: 100%; gap: 5px; }.migration-path-heading .chart-workspace-controls .quiet-button, .migration-path-heading .dock-icon-button { width: 32px; min-width: 32px; min-height: 30px; padding: 0; }
 .migration-path-heading h2 { margin: 0; font-size: 1.05rem; }
 .migration-path-heading span { padding-left: 16px; border-left: 1px solid var(--line); color: #c3cfda; font-size: .78rem; }
 .migration-path-layout { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; padding: 4px 12px 0; }
@@ -931,3 +931,10 @@ body[data-chart-only] :is(#symbolWorkspaceTabs, #symbolMapPanel, #symbolFocusedE
 .stdev-inbox-details .stdev-route-BTD { color: #48dfb6; }
 .stdev-inbox-details .stdev-route-STR { color: #ff808b; }
 @media (max-width: 500px) { .stdev-alert-filters { grid-template-columns: 1fr; } }
+
+.migration-path-heading .chart-workspace-controls #migrationFitMss { width: auto; min-width: max-content; padding: 0 8px; white-space: nowrap; }
+.migration-path-heading #migrationMssMode { min-width: 0; max-width: 100%; }
+.migration-chart-legend i.mss-bull, .migration-chart-legend i.mss-bear, .migration-chart-legend i.mss-invalidated { height: 2px; background: #31e6b0; }
+.migration-chart-legend i.mss-bear { background: #ff727d; }
+.migration-chart-legend i.mss-invalidated { background: #a18ba7; opacity: .6; }
+.migration-chart-legend i.mss-invalidation { width: 9px; height: 9px; transform: rotate(45deg); background: #ffc45c; }

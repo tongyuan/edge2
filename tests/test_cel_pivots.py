@@ -33,6 +33,8 @@ class CelPivotLineageTests(unittest.TestCase):
 
     def setUp(self):
         with transaction(self.url) as connection, connection.cursor() as cursor:
+            # Disposable fixture reset only; production journal guards stay enabled.
+            cursor.execute("SET LOCAL session_replication_role = replica")
             cursor.execute("TRUNCATE cel_epoch, cel_instrument RESTART IDENTITY CASCADE")
         clean(self.url)
         self.ledger = CanonicalEvidenceLedger(self.url)

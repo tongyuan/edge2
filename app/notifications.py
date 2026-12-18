@@ -51,11 +51,15 @@ def build_push_destination(
         if detail["instrument_id"]:
             params["instrument_id"] = detail["instrument_id"]
         return "/mrz/symbols?" + urlencode(params)
-    if event_type == "MSS":
+    if event_type in {"MSS", "MSS_INVALIDATED"}:
         context = event_context or {}
         try:
             kind = {"BUY": "BULLISH_MSS", "SELL": "BEARISH_MSS"}[context["mss_opportunity"]]
-            event = f"mss:{UUID(str(context.get('unified_mss_id') or context['mss_id']))}"
+            if event_type == "MSS_INVALIDATED":
+                kind += "_INVALIDATED"
+                event = f"mss-invalidation:{UUID(str(context['mss_invalidation_id']))}"
+            else:
+                event = f"mss:{UUID(str(context.get('unified_mss_id') or context['mss_id']))}"
             instrument = str(UUID(str(context["mss_instrument_id"])))
             epoch = UUID(str(context["mss_epoch_id"]))
             publication = int(context["mss_publication_no"])
@@ -993,7 +997,7 @@ class NotificationRepository:
                     WHERE deliverable = TRUE
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                     """
                 )
@@ -1013,7 +1017,7 @@ class NotificationRepository:
                     WHERE n.deliverable = TRUE
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                       AND n.id > %s
                       AND (
@@ -1022,7 +1026,7 @@ class NotificationRepository:
                           OR (n.event_type = 'MRZ_NEAR_MISS' AND p.near_miss_enabled)
                           OR (n.event_type = 'STRUCTURAL_DEVELOPMENT'
                               AND p.structural_development_enabled)
-                          OR (n.event_type = 'MSS' AND p.mss_enabled)
+                          OR (n.event_type IN ('MSS','MSS_INVALIDATED') AND p.mss_enabled)
                           OR (n.event_type = 'STDEV' AND p.stdev_enabled)
                       )
                       AND (
@@ -1033,7 +1037,7 @@ class NotificationRepository:
                           )
                       )
                       AND (
-                          n.event_type <> 'MSS'
+                          n.event_type NOT IN ('MSS','MSS_INVALIDATED')
                           OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
                       )
                       AND (
@@ -1177,7 +1181,7 @@ class NotificationRepository:
                       AND n.dismissed_at IS NULL
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -1188,7 +1192,7 @@ class NotificationRepository:
                           )
                       )
                       AND (
-                          n.event_type <> 'MSS'
+                          n.event_type NOT IN ('MSS','MSS_INVALIDATED')
                           OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
                       )
                       AND (
@@ -1220,7 +1224,7 @@ class NotificationRepository:
                       AND n.dismissed_at IS NULL
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -1231,7 +1235,7 @@ class NotificationRepository:
                           )
                       )
                       AND (
-                          n.event_type <> 'MSS'
+                          n.event_type NOT IN ('MSS','MSS_INVALIDATED')
                           OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
                       )
                       AND (
@@ -1275,7 +1279,7 @@ class NotificationRepository:
                       AND deliverable = TRUE
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                     RETURNING id
                     """,
@@ -1294,7 +1298,7 @@ class NotificationRepository:
                       AND deliverable = TRUE
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                     RETURNING id
                     """,
@@ -1315,7 +1319,7 @@ class NotificationRepository:
                       AND n.dismissed_at IS NULL
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                       AND (
                           n.event_type <> 'STRUCTURAL_DEVELOPMENT'
@@ -1326,7 +1330,7 @@ class NotificationRepository:
                           )
                       )
                       AND (
-                          n.event_type <> 'MSS'
+                          n.event_type NOT IN ('MSS','MSS_INVALIDATED')
                           OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
                       )
                       AND (
@@ -1357,7 +1361,7 @@ class NotificationRepository:
                       AND dismissed_at IS NULL
                       AND event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                     RETURNING id
                     """
@@ -1417,7 +1421,7 @@ class NotificationRepository:
                     WHERE n.deliverable = TRUE
                       AND n.event_type IN (
                           'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                          'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                       )
                       AND (
                           (n.event_type = 'MRZ_ACTIVATED' AND p.activation_enabled)
@@ -1425,7 +1429,7 @@ class NotificationRepository:
                           OR (n.event_type = 'MRZ_NEAR_MISS' AND p.near_miss_enabled)
                           OR (n.event_type = 'STRUCTURAL_DEVELOPMENT'
                               AND p.structural_development_enabled)
-                          OR (n.event_type = 'MSS' AND p.mss_enabled)
+                          OR (n.event_type IN ('MSS','MSS_INVALIDATED') AND p.mss_enabled)
                           OR (n.event_type = 'STDEV' AND p.stdev_enabled)
                       )
                       AND (
@@ -1436,7 +1440,7 @@ class NotificationRepository:
                           )
                       )
                       AND (
-                          n.event_type <> 'MSS'
+                          n.event_type NOT IN ('MSS','MSS_INVALIDATED')
                           OR (p.mss_enabled AND n.created_at >= p.mss_enabled_at)
                       )
                       AND (
@@ -1510,13 +1514,13 @@ class NotificationRepository:
                           WHERE n.id = %s
                             AND n.event_type IN (
                                 'MRZ_ACTIVATED', 'MRZ_MIGRATED', 'MRZ_NEAR_MISS',
-                                'STRUCTURAL_DEVELOPMENT', 'MSS', 'STDEV'
+                                'STRUCTURAL_DEVELOPMENT', 'MSS', 'MSS_INVALIDATED', 'STDEV'
                             )
                             AND (
-                                n.event_type NOT IN ('MSS', 'STDEV') OR EXISTS (
+                                n.event_type NOT IN ('MSS','MSS_INVALIDATED','STDEV') OR EXISTS (
                                     SELECT 1 FROM notification_preferences p
                                     JOIN web_push_subscriptions s ON s.id = %s
-                                    WHERE p.singleton AND CASE WHEN n.event_type = 'MSS'
+                                    WHERE p.singleton AND CASE WHEN n.event_type IN ('MSS','MSS_INVALIDATED')
                                         THEN p.mss_enabled AND n.created_at >= p.mss_enabled_at
                                         ELSE p.stdev_enabled AND n.created_at >= p.stdev_enabled_at END
                                       AND (p.alert_scope = 'ALL_SYMBOLS' OR EXISTS (
@@ -1854,6 +1858,19 @@ def mss_notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    if row["event_type"] == "MSS_INVALIDATED":
+        symbol = row["symbol"]
+        name = "Bullish MSS Invalidated" if row["mss_opportunity"] == "BUY" else "Bearish MSS Invalidated"
+        context = row["mss_invalidation_context"]
+        broken = "LH" if row["mss_opportunity"] == "BUY" else "HL"
+        destination = build_push_destination("MSS_INVALIDATED", symbol, row)
+        return {
+            "version": 2, "event_type": row["event_type"], "event_id": row["source_event_key"],
+            "source_event_key": row["source_event_key"], "title": f"{symbol} — {name}", "event_name": name,
+            "body": f"Broken {broken}: {row['mss_broken_pivot_price']} · Invalidated by migration #{context['migration_sequence']} at {context['migration_midpoint']}",
+            "symbol": symbol, "opportunity": row["mss_opportunity"], "occurred_at": iso(row["occurred_at"]),
+            "original_mss_id": context["original_mss_id"], "destination": destination, "url": destination,
+        }
     if row["event_type"] == "MSS":
         return mss_notification_payload(row)
     if row["event_type"] == "STDEV":

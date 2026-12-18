@@ -311,3 +311,19 @@ test("unresolved candidates are excluded and a selected ID never falls back to a
   }), evidence), /duplicate identities/);
   await assert.rejects(mapping.loadUnifiedFull("QAUP", async () => ({ ...readout, symbol: "OTHER" }), evidence), /instrument/);
 });
+
+test("v4 XAUUSD lifecycle has stable original and invalidation identities and no future leakage", () => {
+  const v4 = name => readFileSync(join(__dirname, "../docs/interface/examples/edgezm-v4", name+".txt"), "utf8");
+  const full = mapping.validateLifecycle(v4("full-XAUUSD"), "XAUUSD");
+  const selected = mapping.validateLifecycle(v4("selected-XAUUSD-invalidation"), "XAUUSD");
+  const before = mapping.validateLifecycle(v4("checkpoint-2200-XAUUSD"), "XAUUSD");
+  const after = mapping.validateLifecycle(v4("checkpoint-2354-XAUUSD"), "XAUUSD");
+  assert.deepEqual(before.lifecycle.map(row=>row[2]), ["INTACT","INTACT"]);
+  assert.deepEqual(after.lifecycle.map(row=>row[2]), ["INTACT","INVALIDATED"]);
+  const invalidation = full.lifecycle.find(row=>row[2]==="INVALIDATED");
+  assert.equal(invalidation[4], selected.header[23]);
+  assert.equal(invalidation[9], "3703.3325");
+  assert.equal(invalidation[4],after.lifecycle.find(row=>row[2]==="INVALIDATED")[4]);
+  assert.throws(()=>mapping.validateLifecycle(v4("malformed-equality"),"XAUUSD"));
+  assert.throws(()=>mapping.validateLifecycle(v4("full-XAUUSD")+"\n"+v4("full-XAUUSD").split("\n").find(line=>line.startsWith("L|")),"XAUUSD"));
+});

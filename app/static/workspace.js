@@ -581,20 +581,21 @@
       }
     } else range.textContent = detail ? "No active MRZ" : "Unavailable";
     const coverage = opportunity?.coverage?.status;
-    const qualified = ["verified_active", "available"].includes(coverage) ? opportunity.current_opportunity : null;
-    let currentOpportunity = qualified && ["BUY", "SELL"].includes(qualified.direction)
-      ? element("span", `symbol-data-badge tone-${qualified.direction.toLowerCase()}`, qualified.direction === "BUY" ? "Bullish" : "Bearish")
-      : ["verified_inactive", "available", "no_mrz_history"].includes(coverage) ? "No active MSS bias"
-        : coverage === "warming_up" ? "Warming up"
-          : ["reconciliation", "reconciliation_required"].includes(coverage) ? "Requires reconciliation" : "Unavailable";
-    if (qualified?.latest_supporting_mss_id && onSupport) {
-      const open = element("button", "quiet-button symbol-data-line", "Supporting MSS");
-      open.type = "button";
-      open.addEventListener("click", () => onSupport(qualified.latest_supporting_mss_id));
-      const details = element("div", "");
-      details.append(currentOpportunity, open);
-      currentOpportunity = details;
-    }
+    let currentOpportunity = element("span", "radar3-badges");
+    if (opportunity?.intact_counts && coverage === "available") {
+      for (const direction of ["BUY", "SELL"]) {
+        const count = opportunity.intact_counts[direction];
+        if (!count) continue;
+        const badge = element("span", `symbol-data-badge tone-${direction.toLowerCase()}`,
+          `${direction === "BUY" ? "Bullish" : "Bearish"} ${count}`);
+        currentOpportunity.append(badge);
+      }
+      if (!currentOpportunity.childNodes.length) currentOpportunity.textContent = "No intact MSS";
+    } else if (["reconciliation", "reconciliation_required"].includes(coverage)) {
+      currentOpportunity.textContent = "Requires reconciliation";
+    } else if (["available", "no_mrz_history", "verified_inactive"].includes(coverage)) {
+      currentOpportunity.textContent = "No intact MSS";
+    } else currentOpportunity.textContent = "Unavailable";
     const name = element("span", "", symbol);
     const displayName = detail?.instrument_name || profile?.instrument_name || profile?.display_name || profile?.name;
     if (displayName && displayName !== symbol) name.append(element("span", "symbol-data-line", displayName));
@@ -606,7 +607,7 @@
       return group;
     }));
     populate("#symbolOverviewRows", [["Instrument", name], ["IPDA Location", locationValue],
-      ["Active MRZ", range], ["MSS Bias", currentOpportunity]]);
+      ["Active MRZ", range], ["Intact MSS", currentOpportunity]]);
     const sequence = element("span", "symbol-sequence");
     const entries = intelligence.recent_sequence_details?.length ? intelligence.recent_sequence_details
       : (intelligence.recent_sequence || []).map((type) => ({ type }));
@@ -745,14 +746,18 @@
     const pinned = (checkpoint, legacy) => checkpoint ? `?${new URLSearchParams({ checkpoint })}`
       : legacy ? `?${new URLSearchParams({ as_known_at: legacy })}` : "";
     const notifiedMss = async (checkpoint, signal) => {
+      if (!checkpoint) return null;
+      const readout = await get(mssPath + pinned(checkpoint), signal, true);
+      if (readout?.source_checkpoint !== checkpoint || readout?.symbol !== symbol) return null;
       const event = context.get("event");
-      if (!checkpoint || !event?.startsWith("mss:")) return null;
-      const receipt = await get(`${mssPath}/events/${encodeURIComponent(event.slice(4))}${pinned(checkpoint)}`, signal, true);
-      const proof = receipt?.event;
-      if (receipt?.source_checkpoint !== checkpoint || proof?.symbol !== symbol
-        || proof?.mss_id !== event.slice(4) || proof.event_type !== context.get("event_kind")
-        || proof.canonical_instrument_id !== context.get("instrument_id")) return null;
-      return { symbol, canonical_instrument_id: proof.canonical_instrument_id, mss_history: [proof] };
+      if (!event?.startsWith("mss:") && !event?.startsWith("mss-invalidation:")) return readout;
+      const identity = event.split(":")[1];
+      const receipt = await get(`${mssPath}/events/${encodeURIComponent(identity)}${pinned(checkpoint)}`, signal, true);
+      if (receipt?.source_checkpoint !== checkpoint || receipt.event?.symbol !== symbol) return readout;
+      if (event.startsWith("mss:") && !readout.mss_history.some(row => row.mss_id === identity)) {
+        readout.mss_history.push({...receipt.event, validity: "UNRESOLVED", invalidation: null});
+      }
+      return readout;
     };
     try {
       if (chartOnly && live) {
@@ -775,7 +780,7 @@
               || selectedMss;
             panel.hidden = false;
             status.hidden = true;
-            renderSymbolHistory(history, symbol, { intelligence, refreshing, autoShow: true });
+            renderSymbolHistory(history, symbol, { intelligence, refreshing, autoShow: true, mssEvents: model.mss });
             if (selectedMss) globalObject.edgeMigrationPath.showInvestigationSelection(selectedMss, false);
           },
           onError(error) {
@@ -793,16 +798,16 @@
         const eventId = context.get("event");
         const [history, intelligence, mss, sealed] = await Promise.all([
           get(`${path}/history${suffix}`), get(`${path}/structural-intelligence${suffix}`),
-          !checkpoint && !legacy && eventId?.startsWith("mss:") ? get(mssPath, request.signal, true)
+          !checkpoint && !legacy ? get(mssPath, request.signal, true)
             : notifiedMss(checkpoint, request.signal),
-          checkpoint && eventId?.startsWith("mss:") ? get(`${path}/opportunity-evidence${suffix}`, request.signal, true) : null,
+          checkpoint ? get(`${path}/opportunity-evidence${suffix}`, request.signal, true) : null,
         ]);
         if (request.signal.aborted) return;
         requireScope(checkpoint === "latest" ? history.evidence_snapshot.verified_checkpoint : checkpoint, [history, intelligence]);
         panel.hidden = false;
         status.hidden = true;
-        renderSymbolHistory(history, symbol, { intelligence, legacyTime: legacy });
         const events = mss || sealed ? api.create({ symbol }, history, sealed, null, mss).mss : [];
+        renderSymbolHistory(history, symbol, { intelligence, legacyTime: legacy, mssEvents: events });
         const selected = events.find((event) => event.canonical_event_id === eventId);
         if (selected) globalObject.edgeMigrationPath.showInvestigationSelection(selected, false);
         return;
@@ -913,7 +918,7 @@
           render(frame, select, refreshing) {
             selectState = select;
             const ticker = zones.tickerIdentity(symbol, frame.exportDetail);
-            mappingActions.setContext(frame.exportDetail, frame.scope !== "current");
+            mappingActions.setContext(frame.exportDetail, frame.scope !== "current", frame.checkpoint);
             if (frame.scope !== "current") {
               const scope = $("#symbolHeaderSubtitle");
               const back = element("a", "", "Open current workspace");
@@ -931,12 +936,12 @@
               intelligence: frame.intelligence, opportunity: frame.opportunity,
             });
             renderSymbolStructuralIntelligence(frame.symbolContext, frame.intelligence,
-              frame.scope === "current" ? frame.currentMss : frame.opportunity, symbol, frame.model,
+              frame.currentMss || frame.opportunity, symbol, frame.model,
               (id) => select({ canonical_event_id: `mss:${id}` }));
             panel.hidden = false;
             status.hidden = true;
             renderSymbolHistory(frame.history, symbol, { intelligence: frame.intelligence, legacyTime: frame.legacyTime,
-              onSelection: selectMigration, autoShow: true, refreshing });
+              onSelection: selectMigration, mssEvents: frame.model.mss, onMssSelection: select, autoShow: true, refreshing });
           },
           selectedMapping(frame, event) {
             if (event?.category === "STDEV") return null;
@@ -1214,7 +1219,12 @@
       const detailCell = element("td", "event-history-details");
       detailCell.append(element("span", "", details || "Canonical event"));
       if (event.event_type === "CURRENT_PRESSURE_CHANGED") detailCell.append(element("small", "", `Trigger ${event.source_trigger_event_id} · Lifecycle ${event.lifecycle_activation_event_id}`));
-      const open = element("td", ""); open.append(symbolLink(event.symbol, "Open"));
+      const open = element("td", "");
+      if (event.event_type?.includes("MSS") && event.destination?.startsWith("/mrz/symbols?")) {
+        const exact = element("a", "radar3-link", "Open");
+        exact.href = event.destination;
+        open.append(exact);
+      } else open.append(symbolLink(event.symbol, "Open"));
       row.append(timeCell, element("td", "event-symbol", event.symbol), eventCell, detailCell, open);
       body.append(row);
     });

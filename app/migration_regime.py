@@ -23,11 +23,11 @@ def _mss_reference(event):
     return {key: event[key] for key in ("mss_id", "direction", "trigger", "broken_pivot")}
 
 
-def reconstruct_regime(rows, events, lifecycles, *, limitations=()):
+def reconstruct_regime(rows, events, invalidation_events, *, limitations=()):
     """Fold evidence at the state that confirms or triggers it.
 
-    Inputs are the qualified current chain and the exact Stage 4 validity
-    history. Only MSS admitted during this specific transition can support it.
+    Inputs are the qualified chain and independent first invalidation events.
+    Only MSS admitted during the specific transition can support it.
     """
     result = {"status": "candidate", "code": "undetermined", "commencement": None,
               "establishment": [], "transition": None, "history": [],
@@ -46,10 +46,9 @@ def reconstruct_regime(rows, events, lifecycles, *, limitations=()):
 
     by_trigger = {event["trigger"]["native_key"]: event for event in events}
     invalidations = defaultdict(dict)
-    for lifecycle in lifecycles:
-        for support in lifecycle["supports"]:
-            if invalidation := support["invalidation"]:
-                invalidations[invalidation["native_key"]][support["mss_id"]] = invalidation
+    for invalidation in invalidation_events:
+        trigger = invalidation["trigger"]
+        invalidations[trigger["native_key"]][invalidation["mss_id"]] = trigger
 
     code = "undetermined"
     transition = None

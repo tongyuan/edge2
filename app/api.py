@@ -22,7 +22,7 @@ from app.activation_feasibility import ActivationFeasibilityService
 from app.cel import CanonicalEvidenceLedger, Checkpoint
 from app.cel_capture import CelIntegrityError, json_text
 from app.cel_opportunities import OpportunityEvidence
-from app.unified_mss import UnifiedMssEvidence, aggregate_groups
+from app.unified_mss import UnifiedMssEvidence, aggregate_mss_groups
 from app.cel_replay import CanonicalReplay, legacy_verification
 from app.concentration import MIN_CLUSTER_OBSERVATIONS
 from app.config import Settings
@@ -598,7 +598,7 @@ def create_app(
                 if checkpoint:
                     sealed = OpportunityEvidence(ledger, checkpoint, live=True)
                     evaluations = UnifiedMssEvidence(ledger).project(
-                        cursor, sealed, sealed._scope(cursor), symbols, include_regime=candidate_regime,
+                        cursor, sealed, sealed._scope(cursor), symbols, include_regime=candidate_regime, as_of=end,
                     )
                     if candidate_regime:
                         inputs["migration_regimes"] = {
@@ -608,7 +608,7 @@ def create_app(
                                   for group in sorted(groups, key=lambda group: group["id"])]
                     opportunities = {
                         "scope": "latest", "source_checkpoint": checkpoint.token, "evaluated_at": end.isoformat(),
-                        **aggregate_groups(membership, evaluations, window, end),
+                        **aggregate_mss_groups(membership, evaluations, window, end),
                     }
                     breadth = StructureBreadth(ledger, checkpoint, live=True).read(
                         end, cursor=cursor, window=window, group_id=group_id,
@@ -655,7 +655,7 @@ def create_app(
                 if checkpoint:
                     sealed = OpportunityEvidence(ledger, checkpoint, live=True)
                     unified = UnifiedMssEvidence(ledger).project(
-                        cursor, sealed, sealed._scope(cursor), [normalized], include_regime=candidate_regime,
+                        cursor, sealed, sealed._scope(cursor), [normalized], include_regime=candidate_regime, as_of=end,
                     )[normalized]
                     unified.update(source_checkpoint=checkpoint.token, evaluated_at=end.isoformat(), scope="latest")
                     view = CanonicalReplay(ledger, normalized, checkpoint, _publication_cursor=cursor)
@@ -1122,10 +1122,28 @@ def create_app(
     def mrz_event_history(
         limit: int = Query(default=200, ge=1, le=500),
     ) -> JSONResponse:
-        return JSONResponse(
-            {"events": notification_repository.event_history(limit)},
-            headers={"Cache-Control": "no-store, max-age=0"},
-        )
+        events = notification_repository.event_history(limit)
+        from urllib.parse import urlencode
+
+        history, checkpoint = UnifiedMssEvidence(CanonicalEvidenceLedger(resolved.database_url)).global_history()
+        for event in history:
+            invalidated = event["event_type"].endswith("_INVALIDATED")
+            identity = (f"mss-invalidation:{event['event_id']}" if invalidated else f"mss:{event['mss_id']}")
+            title = ("Bullish" if event["direction"] == "BUY" else "Bearish") + " MSS" + (" Invalidated" if invalidated else "")
+            pivot = event["broken_pivot"]
+            trigger = event["trigger"]
+            events.append({
+                "id": identity, "symbol": event["symbol"], "event_type": event["event_type"],
+                "event_name": title, "occurred_at": event["occurred_at"],
+                "body": f"Broken {pivot['classification']}: {pivot['midpoint']} · Migration #{trigger.get('sequence')} at {trigger.get('midpoint')}",
+                "destination": "/mrz/symbols?" + urlencode({
+                    "symbol": event["symbol"], "tab": "map", "checkpoint": checkpoint,
+                    "event": identity, "event_kind": event["event_type"], "instrument_id": event["canonical_instrument_id"],
+                }),
+            })
+        events.sort(key=lambda event: (event["occurred_at"], str(event["id"])), reverse=True)
+        return JSONResponse({"events": events[:limit]}, headers={"Cache-Control": "no-store, max-age=0"})
+
 
     @application.get("/api/mrz/pressure-history")
     def mrz_pressure_history(
@@ -1369,25 +1387,34 @@ def create_app(
             raise HTTPException(status_code=503, detail="canonical_evidence_unavailable") from exc
 
     @application.get("/api/mss-intelligence/{symbol}")
-    def unified_symbol_mss(symbol: str, checkpoint: Literal["latest"] = Query("latest")) -> JSONResponse:
-        return JSONResponse(unified_mss_response(symbol), headers={"Cache-Control": "no-store"})
+    def unified_symbol_mss(symbol: str, checkpoint: str = Query("latest")) -> JSONResponse:
+        if checkpoint == "latest":
+            result = unified_mss_response(symbol)
+        else:
+            ledger = evidence_ledger()
+            result = UnifiedMssEvidence(ledger).read_checkpoint(
+                symbol, select_checkpoint(ledger, checkpoint), include_regime=candidate_regime,
+            )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @application.get("/api/mss-intelligence/{symbol}/events/{mss_id}")
     def unified_mss_event(symbol: str, mss_id: UUID, checkpoint: str = Query("latest")) -> JSONResponse:
         if checkpoint != "latest":
             from app.unified_mss_notifications import notification_event
 
-            result = notification_event(evidence_ledger(), symbol, mss_id, checkpoint)
-            if result is None:
-                raise HTTPException(status_code=404, detail="mss_event_not_found")
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
-        result = unified_mss_response(symbol)
+            ledger = evidence_ledger()
+            receipt = notification_event(ledger, symbol, mss_id, checkpoint)
+            if receipt is not None:
+                return JSONResponse(receipt, headers={"Cache-Control": "no-store"})
+            result = UnifiedMssEvidence(ledger).read_checkpoint(symbol, select_checkpoint(ledger, checkpoint))
+        else:
+            result = unified_mss_response(symbol)
         event = next((item for item in result["mss_history"] if item["mss_id"] == str(mss_id)), None)
         if event is None:
+            event = next((item for item in result["invalidation_events"] if item["event_id"] == str(mss_id)), None)
+        if event is None:
             raise HTTPException(status_code=404, detail="mss_event_not_found")
-        supports = [support for lifecycle in result["opportunity_history"] for support in lifecycle["supports"]
-                    if support["mss_id"] == str(mss_id)]
-        return JSONResponse({"event": event, "supports": supports, "coverage": result["coverage"],
+        return JSONResponse({"event": event, "supports": [], "coverage": result["coverage"],
                              "source_checkpoint": result["source_checkpoint"]}, headers={"Cache-Control": "no-store"})
 
     @application.get("/api/group-mss-intelligence")

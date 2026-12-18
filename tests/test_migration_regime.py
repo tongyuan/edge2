@@ -3,7 +3,7 @@ from unittest import TestCase
 
 from app.migration_regime import reconstruct_regime
 from app.structural_intelligence import classify_structural_history
-from app.unified_mss import project_instrument, replay_opportunities
+from app.unified_mss import project_instrument, replay_mss_lifecycle
 from tests.test_unified_mss import fixture_event, migration_rows
 
 
@@ -42,7 +42,7 @@ class MigrationRegimeTests(TestCase):
                 self.assertEqual([p["type"] for p in regime["establishment"]], [first, second])
                 later = migration_rows(series + [100 if mature == "ascending" else 200])
                 existing_mss = accepted["mss_history"]
-                validity, _ = replay_opportunities(later, existing_mss)
+                validity = replay_mss_lifecycle(later, existing_mss)['invalidation_events']
                 self.assertEqual(reconstruct_regime(later, existing_mss, validity)["code"], mature)
                 plain = project_instrument("FIX", "fixture", migration_rows(series))
                 self.assertEqual({k:v for k,v in accepted.items() if k != "migration_regime"}, plain)
@@ -82,12 +82,12 @@ class MigrationRegimeTests(TestCase):
     def test_independent_support_eligibility_and_failure(self):
         rows = migration_rows(self.descending + [148, 149, 142, 139])
         events = [fixture_event(rows[7], 140, "BUY", 8), fixture_event(rows[8], 147, "BUY", 9)]
-        lifecycles, _ = replay_opportunities(rows[:10], events)
+        lifecycles = replay_mss_lifecycle(rows[:10], events)['invalidation_events']
         ongoing = reconstruct_regime(rows[:10], events, lifecycles)
         self.assertEqual(ongoing["code"], "transitional_improving")
         self.assertIsNone(ongoing["transition"]["supporting_mss"][0]["invalidation"])
         self.assertEqual(ongoing["transition"]["supporting_mss"][1]["invalidation"]["sequence"], 10)
-        lifecycles, _ = replay_opportunities(rows, events)
+        lifecycles = replay_mss_lifecycle(rows, events)['invalidation_events']
         failed = reconstruct_regime(rows, events, lifecycles)
         self.assertEqual(failed["code"], "descending")
         self.assertEqual(failed["history"][-1]["outcome"], "support_invalidated")
@@ -96,7 +96,7 @@ class MigrationRegimeTests(TestCase):
     def test_opposing_mss_restores_prior_regime_before_maturity(self):
         rows = migration_rows(self.descending + [148, 145])
         events = [fixture_event(rows[7], 140, "BUY", 8), fixture_event(rows[8], 146, "SELL", 9)]
-        lifecycles, _ = replay_opportunities(rows, events)
+        lifecycles = replay_mss_lifecycle(rows, events)['invalidation_events']
         result = reconstruct_regime(rows, events, lifecycles)
         self.assertEqual(result["code"], "descending")
         self.assertEqual(result["history"][-1]["opposing_mss"]["mss_id"], "mss-9")
@@ -138,8 +138,8 @@ class MigrationRegimeTests(TestCase):
                 result = self.project(prices)
                 self.assertEqual(len(result["mss_history"]), 1)
                 self.assertEqual(result["migration_regime"]["code"], original)
-                self.assertIsNone(result["current_opportunity"])
-                self.assertEqual(result["opportunity_history"][-1]["closure"]["reason"], "structural_invalidation")
+                self.assertEqual(sum(result["intact_counts"].values()), 0)
+                self.assertTrue(result["invalidation_events"])
 
     def test_retained_canonical_history_can_establish_once_its_pair_confirms(self):
         retained = migration_rows(self.descending)

@@ -14,6 +14,7 @@
     MRZ_ACTIVATED: "MRZ Activation", MRZ_MIGRATED: "MRZ Migration", MRZ_NEAR_MISS: "Near Miss",
     BTD_RECLAIM: "BTD Reclaim", STR_REJECTION: "STR Rejection",
     BULLISH_MSS: "Bullish MSS", BEARISH_MSS: "Bearish MSS",
+    BULLISH_MSS_INVALIDATED: "Bullish MSS Invalidated", BEARISH_MSS_INVALIDATED: "Bearish MSS Invalidated",
   };
   const human = (value) => String(value || "").replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
   const instant = (value) => value ? Date.parse(value) : -Infinity;
@@ -38,15 +39,17 @@
     const reference = (ref) => ref && (native.get(ref.native_key) || referenceState(ref));
     const supportById = new Map((readout.opportunity_history || []).flatMap((life) =>
       life.supports.map((support) => [support.mss_id, { support, life }])));
-    return readout.mss_history.map((event) => {
+    const breaks = readout.mss_history.map((event) => {
       const trigger = reference(event.trigger);
       const broken = reference(event.broken_pivot);
       const previous = reference(event.preceding_migration);
       const entry = supportById.get(event.mss_id);
       const sealed = event.provenance?.sealed_proof;
+      const invalidating = reference(event.invalidation?.trigger);
       return { ...event, unified: true, canonical_event_id: `mss:${event.mss_id}`, category: "MSS",
         effective_at: event.occurred_at, known_at: sealed?.seal_recorded_at,
         stateKey: trigger?.event_key, brokenStateKey: broken?.event_key, previousStateKey: previous?.event_key,
+        invalidatingStateKey: invalidating?.event_key,
         lower_bound: event.trigger.lower ?? trigger?.lower, upper_bound: event.trigger.upper ?? trigger?.upper,
         price: event.trigger.midpoint, migration_midpoint: event.trigger.midpoint,
         broken_reference: { type: event.broken_pivot.classification, midpoint: event.broken_pivot.midpoint },
@@ -54,6 +57,19 @@
         currentLifecycle: Boolean(entry && entry.life.opportunity_id === readout.current_opportunity?.opportunity_id),
       };
     });
+    const invalidations = (readout.invalidation_events || []).flatMap(event => {
+      const origin = breaks.find(row => row.mss_id === event.mss_id);
+      if (!origin) return [];
+      const trigger = reference(event.trigger);
+      return [{...origin, ...event, canonical_event_id: `mss-invalidation:${event.event_id}`,
+        category: "MSS", isInvalidation: true, validity: "INVALIDATED", invalidation: event,
+        effective_at: event.occurred_at, known_at: event.provenance?.publication_recorded_at,
+        originalTriggerStateKey: origin.stateKey, stateKey: trigger?.event_key,
+        price: event.trigger.midpoint, migration_midpoint: event.trigger.midpoint,
+        broken_reference: origin.broken_reference, originalBreak: origin,
+      }];
+    });
+    return [...breaks, ...invalidations];
   }
 
   function create(detail, history, opportunity, sealedHistory = null, unified = null) {
@@ -170,7 +186,7 @@
         && (!evidenceId || row.evidence_id === evidenceId || row.trigger_evidence?.evidence_id === evidenceId)
         && (!versionId || row.version_id === versionId || row.trigger_evidence?.version_id === versionId));
     if (exact) return exact;
-    if (kind === "BULLISH_MSS" || kind === "BEARISH_MSS") return null;
+    if (kind?.includes("MSS")) return null;
     if (evidenceId || versionId) {
       const matches = (row) => (!evidenceId || row.evidence_id === evidenceId) && (!versionId || row.version_id === versionId);
       return model.mrz.find(matches) || model.rows.find(matches) || null;
@@ -231,7 +247,7 @@
     if (isMss) {
       const broken = selected.broken_reference;
       prices = broken ? [[`Broken ${broken.type} price`, broken.midpoint]] : [];
-      if (selected.unified) prices.push(["Triggering migration midpoint", selected.migration_midpoint]);
+      if (selected.unified) prices.push([selected.isInvalidation ? "Invalidating migration midpoint" : "Triggering migration midpoint", selected.migration_midpoint]);
     } else if (isMrz || isNear) {
       prices = [["Upper bound", selected.upper_bound], ["Midpoint", selected.price], ["Lower bound", selected.lower_bound]];
     } else {
@@ -263,7 +279,20 @@
       ? bias[0].toUpperCase() + bias.slice(1) : null);
     const status = human(selected.opportunity_status);
     field(headline, "Bias status", isMss && historical && status ? `${status} at replay boundary` : status);
-    if (selected.unified) {
+    if (selected.unified && selected.validity) {
+      const origin = selected.originalBreak || selected;
+      const inv = selected.invalidation;
+      field(headline, "Original MSS occurred", exactTime(origin.occurred_at));
+      field(headline, "Triggering migration", origin.trigger.sequence ? `#${origin.trigger.sequence}` : null);
+      field(headline, "Broken confirmed pivot", `${origin.broken_pivot.classification} #${origin.broken_pivot.sequence}`);
+      field(headline, "Structural validity", human(selected.validity.toLowerCase()));
+      const seconds = selected.lifecycle_duration_seconds;
+      field(headline, "Lifecycle duration", seconds == null ? "Unavailable" : `${Math.floor(seconds / 86400)}d ${Math.floor(seconds % 86400 / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`);
+      if (inv) field(headline, "Invalidating migration",
+        `#${inv.trigger.sequence} · ${inv.trigger.midpoint} · ${exactTime(inv.occurred_at)}`);
+      field(headline, "Evidence provenance", human(origin.provenance?.basis));
+      field(headline, "Evidence coverage", human(origin.coverage));
+    } else if (selected.unified) {
       const { support, lifecycle, trigger, broken_pivot: pivot } = selected;
       field(headline, "Triggering migration", trigger.sequence ? `#${trigger.sequence}` : null);
       field(headline, "Broken confirmed pivot", [pivot.classification, pivot.sequence && `#${pivot.sequence}`].filter(Boolean).join(" "));

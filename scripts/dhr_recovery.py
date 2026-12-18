@@ -28,13 +28,14 @@ from scripts.recovery_manifest import IDENTITY, read_json, time_value, verify_ap
 PLAN_CONTRACTS = {
     "033_dhr_recovery_capture.sql": "EDGE-DHR-033",
     "034_unified_mss_notifications.sql": "EDGE-DHR-034",
+    "035_independent_mss_invalidation_notifications.sql": "EDGE-DHR-035",
 }
 
 
 def recovery_schema(cursor, plan=None):
     cursor.execute("SELECT max(version) AS schema FROM schema_migrations")
     schema = cursor.fetchone()["schema"]
-    require(schema in PLAN_CONTRACTS, "Database schema is outside the validated DHR contract (033/034)")
+    require(schema in PLAN_CONTRACTS, "Database schema is outside the validated DHR contract (033/034/035)")
     if plan is not None:
         require(plan.get("schema") == schema, "Recovery approval targets another schema; replan and obtain new approval")
     return schema

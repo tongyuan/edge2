@@ -33,12 +33,14 @@ function safeNotificationPath(candidate, requireMss = false, requireStdev = fals
         if (instrument) params.set("instrument_id", instrument);
         return `/mrz/symbols?${params}`;
       }
-      if (requireMss || event?.startsWith("mss:") || ["BULLISH_MSS", "BEARISH_MSS"].includes(kind)) {
+      if (requireMss || event?.startsWith("mss:") || event?.startsWith("mss-invalidation:") || ["BULLISH_MSS", "BEARISH_MSS", "BULLISH_MSS_INVALIDATED", "BEARISH_MSS_INVALIDATED"].includes(kind)) {
         const checkpoint = parsed.searchParams.get("checkpoint") || "";
         const instrument = parsed.searchParams.get("instrument_id") || "";
         const [epoch, publication, extra] = checkpoint.split(":");
-        if (!event?.startsWith("mss:") || !UUID_PATTERN.test(event.slice(4))
-          || !["BULLISH_MSS", "BEARISH_MSS"].includes(kind)
+        const invalidation = kind === "BULLISH_MSS_INVALIDATED" || kind === "BEARISH_MSS_INVALIDATED";
+        const prefix = invalidation ? "mss-invalidation:" : "mss:";
+        if (!event?.startsWith(prefix) || !UUID_PATTERN.test(event.slice(prefix.length))
+          || !["BULLISH_MSS", "BEARISH_MSS", "BULLISH_MSS_INVALIDATED", "BEARISH_MSS_INVALIDATED"].includes(kind)
           || !UUID_PATTERN.test(epoch) || !/^[1-9][0-9]*$/.test(publication || "")
           || extra !== undefined || !UUID_PATTERN.test(instrument)) return "/";
         const params = new URLSearchParams({
@@ -113,13 +115,14 @@ self.addEventListener("push", (event) => {
     "MRZ_NEAR_MISS",
     "STRUCTURAL_DEVELOPMENT",
     "MSS",
+    "MSS_INVALIDATED",
     "STDEV",
   ].includes(payload.event_type)
     ? payload.event_type
     : null;
   if (!eventType) return;
-  const destination = safeNotificationPath(payload.destination, eventType === "MSS", eventType === "STDEV");
-  if (["MSS", "STDEV"].includes(eventType) && destination === "/") return;
+  const destination = safeNotificationPath(payload.destination, ["MSS", "MSS_INVALIDATED"].includes(eventType), eventType === "STDEV");
+  if (["MSS", "MSS_INVALIDATED", "STDEV"].includes(eventType) && destination === "/") return;
   event.waitUntil(self.registration.showNotification(payload.title || "EDGE MRZ", {
     body: payload.body || "An authoritative MRZ changed.",
     icon: "/static/edge-intel-radar-icon-192.png",
@@ -139,7 +142,7 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const isMss = event.notification.data?.event_type === "MSS";
+  const isMss = ["MSS","MSS_INVALIDATED"].includes(event.notification.data?.event_type);
   const isStdev = event.notification.data?.event_type === "STDEV";
   const path = safeNotificationPath(event.notification.data?.destination, isMss, isStdev);
   if (isStdev && path === "/") return;

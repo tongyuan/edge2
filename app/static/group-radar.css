@@ -244,3 +244,5 @@
 .radar3-results-table tbody :is(.radar-mss-buy, .radar-mss-sell, .radar-mss-mixed):hover {
   background: color-mix(in srgb, var(--mss-row-tone) 8%, var(--radar-surface));
 }
+
+.radar-mss-badge.tone-inv { --tone: #ffc45c; }

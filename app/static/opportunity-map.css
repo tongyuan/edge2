@@ -509,3 +509,7 @@ body.opportunity-map-maximized { overflow: hidden; }
 .opportunity-map-legend .stdev-btd i { background: #31ebbc; }
 .opportunity-map-legend .stdev-str i { background: #ff626f; }
 .opportunity-map-legend span[hidden] { display: none; }
+
+.opportunity-map-legend :is(.mss-invalidated, .mss-invalidation) i { border-radius: 0; transform: rotate(45deg); }
+.opportunity-map-legend .mss-invalidated i { background: #6f597e; }
+.opportunity-map-legend .mss-invalidation i { background: #ffc45c; }

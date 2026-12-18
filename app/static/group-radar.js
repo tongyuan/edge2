@@ -77,7 +77,71 @@
   }
 
   // Adapt the current read contract to the existing Radar cards and drawers.
+  const mssTrackerCategories = ["BUY", "SELL", "BUY_INV", "SELL_INV"];
+  const mssTrackerLabel = (category) => category.replace("_INV", " INV");
+
+  function independentReadout(readout, savedGroups) {
+    const memberships = new Map(savedGroups.map(group => [String(group.id), group]));
+    const unique = { BUY: new Map(), SELL: new Map() };
+    const tracker = new Map();
+    const allMembers = new Set();
+    const active = new Set();
+    const withheld = new Map();
+    const noHistory = new Set();
+    const groups = readout.groups.map(group => {
+      const id = String(group.group_id);
+      const label = { id, name: memberships.get(id)?.name || group.name };
+      const qualifying_members = {};
+      const breadth = {};
+      Object.values(group.members).forEach(member => {
+        allMembers.add(member.symbol);
+        if (member.coverage?.status === "no_mrz_history") noHistory.add(member.symbol);
+      });
+      for (const symbol of group.reconciliation_members) {
+        if (!withheld.has(symbol)) withheld.set(symbol, {symbol, groups: []});
+        withheld.get(symbol).groups.push(label);
+      }
+      for (const event of group.tracker_events) {
+        if (!tracker.has(event.event_id)) tracker.set(event.event_id, {
+          ...event, unified: true, groups: [], group_ids: [],
+          pivot_type: event.broken_pivot.classification,
+          pivot_midpoint: event.broken_pivot.midpoint, migration_midpoint: event.trigger.midpoint,
+        });
+        const record = tracker.get(event.event_id);
+        record.groups.push(label); record.group_ids.push(id);
+      }
+      for (const direction of directions) {
+        const count = group.intact_symbol_counts[direction];
+        breadth[direction] = {verified_count: count, denominator: group.member_count,
+          percentage: group.member_count ? Math.round(100 * count / group.member_count) : 0};
+        qualifying_members[direction] = group.intact_members[direction].map(member => {
+          const row = {...member, groups: [label], unified: true, independent: true};
+          active.add(member.symbol);
+          const prior = unique[direction].get(member.canonical_instrument_id);
+          if (prior) prior.groups.push(label);
+          else unique[direction].set(member.canonical_instrument_id, {...row, groups: [label]});
+          return row;
+        });
+      }
+      const count = Object.values(group.members).filter(member => Object.values(member.intact_counts).some(Boolean)).length;
+      const warming = Object.values(group.members).filter(member => member.coverage?.status === "no_mrz_history").length;
+      const coverage = {verified_active: count, verified_inactive: group.member_count - count - group.reconciliation_members.length - warming,
+        unavailable: 0, warming_up: warming, reconciliation: group.reconciliation_members.length};
+      return {...group, breadth, qualifying_members, coverage, evaluation: Object.values(group.members)};
+    });
+    return {...readout, unified: true, independent: true, groups, coverage_complete: !withheld.size && !noHistory.size,
+      coverage: {verified_active: active.size, verified_inactive: allMembers.size - active.size - withheld.size - noHistory.size,
+        unavailable: 0, warming_up: noHistory.size, reconciliation: withheld.size},
+      reconciliation: [...withheld.values()],
+      buy_groups: readout.intact_groups.BUY, sell_groups: readout.intact_groups.SELL,
+      buy_unique_symbols: readout.intact_unique_symbols.BUY, sell_unique_symbols: readout.intact_unique_symbols.SELL,
+      unique_symbols: Object.fromEntries(directions.map(direction => [direction, [...unique[direction].values()]])),
+      tracker: {count: readout.tracker_total, records: [...tracker.values()], signalCounts: readout.tracker_counts,
+        groups: Object.fromEntries(groups.map(group => [String(group.group_id), group.tracker_total]))}};
+  }
+
   function unifiedReadout(readout, savedGroups) {
+    if (readout.intact_unique_symbols) return independentReadout(readout, savedGroups);
     const names = new Map(savedGroups.map(({ id, name }) => [String(id), name]));
     const membership = new Map(savedGroups.map(({ id, members }) => [String(id), members]));
     const unique = { BUY: new Map(), SELL: new Map() };
@@ -147,7 +211,10 @@
 
   function mssDirectionCounts(records) {
     const counts = { BUY: 0, SELL: 0 };
-    for (const row of records) counts[row.direction] += 1;
+    for (const row of records) {
+      const key = row.category || row.direction;
+      counts[key] = (counts[key] || 0) + 1;
+    }
     return counts;
   }
 
@@ -162,10 +229,10 @@
     const scope = { type: "tracker", category: "MSS", groupId, ...(symbol && { symbol }) };
     const base = `tracker:${groupId}${symbol ? `:${symbol}` : ""}:MSS`;
     if (!count) return [trackerButton("MSS", count, null, base, true)];
-    return directions.filter((direction) => signals[direction]).map((direction) => {
-      const arrow = direction === "BUY" ? "↑" : "↓";
-      const control = button(`${arrow} ${direction} ${signals[direction]}`,
-        `radar3-tracker is-badge radar-mss-badge tone-${direction.toLowerCase()}`,
+    return mssTrackerCategories.filter((direction) => signals[direction]).map((direction) => {
+      const arrow = direction.endsWith("_INV") ? "" : direction === "BUY" ? "↑ " : "↓ ";
+      const control = button(`${arrow}${mssTrackerLabel(direction)} ${signals[direction]}`,
+        `radar3-tracker is-badge radar-mss-badge tone-${direction.endsWith("_INV") ? "inv" : direction.toLowerCase()}`,
         () => options.onDrawer({ ...scope, direction }), `${base}:${direction}`);
       control.setAttribute("aria-haspopup", "dialog");
       control.setAttribute("aria-expanded", String(options.drawer?.type === scope.type
@@ -180,7 +247,7 @@
   }
 
   function coverageText(coverage) {
-    if (!coverage) return "MSS bias coverage unavailable";
+    if (!coverage) return "Intact MSS coverage unavailable";
     const verified = verifiedCoverage(coverage);
     const counts = [[coverage.warming_up, "warming up"], [coverage.unavailable, "unavailable"],
       [coverage.reconciliation, "requiring reconciliation"]];
@@ -290,14 +357,15 @@
       }
       return item;
     };
-    const total = control("all", `MSS ${count ?? "Unavailable"}`);
+    const total = control("all", `MSS events ${count ?? "Unavailable"}`);
+    total.title = "Intact breaks formed in the period plus invalidations occurring in the period";
     total.setAttribute("aria-label", `Migration Structure Shift · ${count ?? "Unavailable"}`);
     tile.append(total);
     if (count !== null) {
       const signals = element("div", "radar3-mss-signals");
-      for (const direction of directions) {
-        signals.append(control(direction, `${direction} ${overview.radar_mss.signalCounts[direction]}`,
-          `radar-mss-badge tone-${direction.toLowerCase()}`));
+      for (const direction of mssTrackerCategories) {
+        signals.append(control(direction, `${mssTrackerLabel(direction)} ${overview.radar_mss.signalCounts[direction] || 0}`,
+          `radar-mss-badge tone-${direction.endsWith("_INV") ? "inv" : direction.toLowerCase()}`));
       }
       tile.append(signals);
     }
@@ -360,12 +428,12 @@
     for (const category of Object.keys(breadthLabels)) structureTiles.append(breadthButton(category, stats, options));
     evolution.append(structureTiles);
     if (options.separateBreadthAsOf && options.breadthAsOf) evolution.append(element("small", "radar3-coverage", `As of ${time(options.breadthAsOf)}`));
-    opportunities.append(element("h2", "", "Active MSS Bias"));
+    opportunities.append(element("h2", "", "Intact MSS Breadth"));
     const routeTiles = element("div", "radar3-route-tiles");
     const data = options.opportunities;
     const verified = verifiedCoverage(data?.coverage) > 0;
-    const opportunityLimitation = !verified ? "MSS bias evidence is unavailable for this scope."
-      : !data.coverage_complete ? "Some symbols could not be evaluated. See reconciliation evidence." : "";
+    const opportunityLimitation = !verified ? "Intact MSS evidence is unavailable for this scope."
+      : !data.coverage_complete ? "Some symbols have limited MSS evidence. " + coverageText(data.coverage) : "";
     for (const direction of directions) {
       const tile = element("div", `radar3-route tone-${direction.toLowerCase()}`);
       const key = direction.toLowerCase();
@@ -451,7 +519,7 @@
     if (event.mss_id) {
       const link = element("a", "radar3-link", "Open →");
       link.href = ui.symbolPath(event.symbol, {
-        group: groupId, window: options.window, tab: "map", event: `mss:${event.mss_id}`,
+        group: groupId, window: options.window, tab: "map", event: event.event_type?.endsWith("_INVALIDATED") ? `mss-invalidation:${event.event_id}` : `mss:${event.mss_id}`,
         event_kind: event.event_type,
         ...(event.unified ? { checkpoint: null, as_known_at: null } : { instrument_id: event.canonical_instrument_id, ...evidence }),
       });
@@ -539,6 +607,7 @@
       const records = categories.flatMap((category) => trackers[category].filter((item) => item.symbol === symbol));
       return { ...member, symbol, instrumentId: development?.instrument_id || evaluation?.canonical_instrument_id,
         development: development?.latest, opportunity: evaluation?.current_opportunity?.direction,
+        intactCounts: evaluation?.intact_counts, mssCoverage: evaluation?.coverage?.status,
         mssSignals: mssDirectionCounts(trackers.MSS.filter((item) => item.symbol === symbol)),
         recent: [member?.latest_activity_at, ...records.map((item) => item.occurred_at)].filter(Boolean).sort().at(-1),
         counts: Object.fromEntries(categories.map((category) => {
@@ -559,7 +628,7 @@
       ipda: (a, b) => (rank(a) < 0 ? Infinity : rank(a)) - (rank(b) < 0 ? Infinity : rank(b)),
       symbol: () => 0,
     };
-    return members.filter((item) => filter === "all" || item.opportunity === filter
+    return members.filter((item) => filter === "all" || item.opportunity === filter || item.intactCounts?.[filter] > 0
       || item.development?.category === filter || item.migration_structure === filter || item.counts[filter] > 0)
       .sort((a, b) => (compare[sort] || compare.recent)(a, b) || a.symbol.localeCompare(b.symbol)
         || (a.instrumentId || "").localeCompare(b.instrumentId || ""));
@@ -614,7 +683,7 @@
       return panel;
     }
     panel.append(table(["Symbol", "IPDA Location", "Migration Structure", "Structural Development",
-      "MSS Bias", "Tracker Events", "Open"], visible.map((member) => {
+      "Intact MSS", "Tracker Events", "Open"], visible.map((member) => {
       const location = element("span", `radar4-location tone-${member.location?.endsWith("discount") ? "discount"
         : member.location?.endsWith("premium") ? "premium" : "equilibrium"}`, flowAbbreviations.get(member.location) || "Unavailable");
       const fullLocation = member.location_label || locationLabel(member.location);
@@ -646,10 +715,25 @@
       }
       return { rowTone: mssRowTone(member.mssSignals), cells: [element("strong", "", member.symbol), location, structure,
         development ? element("span", `radar3-breadth-pill tone-${development.toLowerCase()}`, development) : null,
-        member.opportunity ? button(biasLabels[member.opportunity],
-          `radar3-breadth-pill tone-${member.opportunity.toLowerCase()}`,
-          () => options.onDrawer({ type: "group", groupId: String(group.id), symbol: member.symbol, route: member.opportunity }),
-          `group:${group.id}:${member.symbol}:${member.opportunity}`) : null,
+        (() => {
+          const counts = member.intactCounts || (member.opportunity ? {[member.opportunity]: 1} : {});
+          const container = element("div", "radar3-badges");
+          for (const direction of directions) {
+            if (!counts[direction]) continue;
+            container.append(button(`${biasLabels[direction]} ${counts[direction]}`,
+              `radar3-breadth-pill tone-${direction.toLowerCase()}`,
+              () => options.onDrawer({type: "group", groupId: String(group.id), symbol: member.symbol, route: direction}),
+              `group:${group.id}:${member.symbol}:${direction}`));
+          }
+          if (!container.childElementCount && member.mssCoverage === "reconciliation_required") {
+            const held = element("span", "", "Unresolved");
+            held.title = "Canonical MSS evidence requires reconciliation";
+            container.append(held);
+          } else if (!container.childElementCount && member.mssCoverage === "no_mrz_history") {
+            container.title = "No canonical MRZ history";
+          }
+          return container;
+        })(),
         badges, open] };
     }), "radar4-member-table"));
     return panel;
@@ -734,27 +818,27 @@
   }
 
   function mssDrawer(options, group, content, rows) {
-    const labels = { all: "Total", ...biasLabels };
+    const labels = { all: "Total", ...biasLabels, BUY_INV: "Bullish invalidated", SELL_INV: "Bearish invalidated" };
     const signals = mssDirectionCounts(rows);
     const direction = Object.hasOwn(labels, options.drawer.direction) ? options.drawer.direction : "all";
     const controls = element("div", "radar3-directions");
     controls.setAttribute("role", "group");
     controls.setAttribute("aria-label", "MSS direction");
     for (const [key, label] of Object.entries(labels)) {
-      const count = key === "all" ? rows.length : signals[key];
+      const count = key === "all" ? rows.length : (signals[key] || 0);
       const control = button(`${label} ${count}`, "quiet-button", () => options.onDirection(key));
       control.setAttribute("aria-pressed", String(direction === key));
       controls.append(control);
     }
-    content.append(controls, element("p", "radar3-drawer-summary", "MSS by original occurrence"));
-    const selected = direction === "all" ? rows : rows.filter((row) => row.direction === direction);
+    content.append(controls, element("p", "radar3-drawer-summary", "Intact breaks by formation and invalidations by their own occurrence"));
+    const selected = direction === "all" ? rows : rows.filter((row) => (row.category || row.direction) === direction);
     if (!selected.length) content.append(ui.status("empty", rows.length ? "No MSS matches this direction." : "No MSS occurred in this period."));
     else content.append(table(["Symbol", "Canonical MSS evidence", "View"], selected.map((row) => {
       const detail = element("div", "radar3-evidence-stack");
       const pivot = row.pivot_type === "LH" ? "Lower High (LH)" : "Higher Low (HL)";
-      detail.append(element("strong", `tone-${row.direction.toLowerCase()}`, `${labels[row.direction]} MSS`),
+      detail.append(element("strong", `tone-${row.direction.toLowerCase()}`, `${biasLabels[row.direction]} MSS${row.category?.endsWith("_INV") ? " Invalidated" : ""}`),
         element("span", "", `Broken ${pivot} · ${row.pivot_midpoint}`),
-        element("span", "", `Migration midpoint · ${row.migration_midpoint ?? "Unavailable"}`),
+        element("span", "", `${row.category?.endsWith("_INV") ? "Invalidating" : "Triggering"} migration midpoint · ${row.migration_midpoint ?? "Unavailable"}`),
         element("span", "", `Occurred · ${time(row.occurred_at)}`),
         element("span", "", row.groups.map((item) => item.name).join(", ")));
       return { cells: [element("strong", "", row.symbol), detail, migrationLink(row, options, group?.id)] };
@@ -901,7 +985,7 @@
     const key = direction.toLowerCase();
     heading.classList.add(`tone-${key}`);
     if (group) {
-      heading.textContent = `${group.name} — ${biasLabels[direction]} MSS Bias`;
+      heading.textContent = `${group.name} — Intact ${biasLabels[direction]} MSS`;
       const stats = groupOpportunity(data, groupId);
       const value = stats.breadth[direction];
       const basis = element("div", "radar3-opportunity-basis");
@@ -915,12 +999,25 @@
     } else {
       const count = data[`${key}_groups`];
       const unique = data[`${key}_unique_symbols`];
-      heading.textContent = `${biasLabels[direction]} MSS Bias — Unique Symbols (${unique})`;
+      heading.textContent = `Intact ${biasLabels[direction]} MSS — Unique Symbols (${unique})`;
       content.append(element("p", "radar3-drawer-summary",
         `${unique} active across ${count} group${count === 1 ? "" : "s"}`));
     }
     if (!rows.length) {
       content.append(ui.status("empty", "No qualifying instruments."));
+      return;
+    }
+    if (data.independent) {
+      for (const row of rows) {
+        const section = element("section", "radar3-evidence-stack radar3-opportunity-support");
+        section.append(element("strong", `tone-${key}`, `${row.symbol} · ${row.intact_count} intact`),
+          element("span", "", row.groups.map(item => item.name).join(", ")));
+        section.append(table(["MSS", "Occurred", "Broken pivot", "Reference price", "Open"], row.intact_mss.map(event => ({
+          cells: [biasLabels[direction], time(event.occurred_at), event.broken_pivot.classification,
+            event.broken_pivot.midpoint, migrationLink({...event, unified: true}, options, groupId)],
+        }))));
+        content.append(section);
+      }
       return;
     }
     if (data.unified) {
@@ -1152,7 +1249,7 @@
     else if (drawer.type === "location-flow") locationFlowDrawer(overview, options, group, heading, content);
     else if (drawer.type === "breadth") structureDrawer(options, group, heading, content);
     else if (drawer.type === "coverage") {
-      heading.textContent = "MSS Bias Reconciliation";
+      heading.textContent = "Intact MSS Reconciliation";
       content.append(element("p", "radar3-drawer-summary", options.opportunities.unified
         ? `${options.opportunities.reconciliation.length} symbols require reconciliation`
         : coverageText(options.opportunities.coverage)));
@@ -1207,7 +1304,7 @@
       count.textContent = searching ? `Groups (${matching.length} of ${filtered.length})` : `Groups (${filtered.length})`;
       if (matching.length) {
         results.replaceChildren(table(["Group", "Members", "IPDA Breadth (P / E / D)", "Location Flow",
-          "Migration Structure", "Structure Breadth", "MSS Bias Breadth", `Tracker Events (${options.window})`, "View"],
+          "Migration Structure", "Structure Breadth", "Intact MSS Breadth", `Tracker Events (${options.window})`, "View"],
         tableRows(overview, matching, options), "radar3-results-table"));
       } else {
         const message = filterUnavailable ? "Evidence for the active filter is unavailable."

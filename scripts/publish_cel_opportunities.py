@@ -31,10 +31,12 @@ def project_notifications(service: NotificationService, *, managed: bool, recove
         if managed:
             # Bound delivery work between publication cycles.
             service.dispatch_pending(event_type="MSS", limit=1)
+            service.dispatch_pending(event_type="MSS_INVALIDATED", limit=1)
             service.dispatch_pending(event_type="STRUCTURAL_DEVELOPMENT", limit=1)
         else:
             service.dispatch_pending(event_type=None if recover else "MSS")
             if not recover:
+                service.dispatch_pending(event_type="MSS_INVALIDATED")
                 service.dispatch_pending(event_type="STRUCTURAL_DEVELOPMENT")
     except Exception:
         LOGGER.exception("Unable to project or deliver sealed intelligence notifications")

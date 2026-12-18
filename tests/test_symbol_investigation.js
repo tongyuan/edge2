@@ -131,7 +131,7 @@ test("selected MSS geometry starts at the canonical reference and clips to the c
   const project = (visible, leftOffset = 0) => migration.mssGeometry(event, records, visible,
     (record) => record.x - leftOffset, (price) => 170 - price, plot);
   const full = project(records);
-  assert.deepEqual(full.referenceLine, { start: 80, y: 52.5, price: "117.50" });
+  assert.deepEqual(full.referenceLine, { start: 80, end: 220, y: 52.5, price: "117.50" });
   assert.deepEqual(full.broken, { x: 80, y: 52.5 });
   assert.equal(full.leg.from.x, 120);
   assert.equal(full.leg.to.x, 180);

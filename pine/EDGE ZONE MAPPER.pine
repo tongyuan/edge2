@@ -1,0 +1,1310 @@
+//@version=6
+indicator("EDGE Zone Mapper V1.5.0", shorttitle="EDGE ZM", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+
+// EDGE is the intelligence engine. Pine renders its exported evidence only.
+// EDGEZM v1/v2/v3/v4; canonical MSS evidence; absolute timestamps; no price-derived pivots.
+
+string GD = "01 — EDGE Mapping"
+bool enableFull = input.bool(true, "Enable Copy Mapping", group=GD, tooltip="Off removes FULL drawings and skips parsing this input. Stored text is retained.")
+string fullText = input.text_area("", "Copy Mapping", group=GD)
+bool enableSelected = input.bool(true, "Enable Copy Selected", group=GD, tooltip="Off removes the selected overlay and skips parsing this input. Stored text is retained.")
+string selectedText = input.text_area("", "Copy Selected", group=GD)
+bool alternateFeed = input.bool(false, "Allow alternate equity feed", group=GD, tooltip="Explicitly allow the same stock/fund ticker on another feed, e.g. BATS:AMZN on NASDAQ:AMZN.")
+string manualMatch = input.string("", "Confirm unmapped instrument", group=GD, tooltip="Only for exports with no qualified ticker. Enter exact EDGE symbol=chart qualified ticker, e.g. SYMBOL=EXCHANGE:SYMBOL. Verify the instrument yourself. Synthetic QA data is not live market evidence.")
+
+string GV = "02 — Display"
+bool showActive = input.bool(true, "Active MRZ", group=GV)
+bool showHistory = input.bool(true, "Historical MRZ", group=GV)
+bool showNM = input.bool(true, "Near Miss", group=GV)
+bool showMid = input.bool(true, "Midpoint", group=GV)
+bool showStructure = input.bool(true, "Structural labels (HH / HL / LH / LL)", group=GV)
+bool showInitial = input.bool(false, "Initial HIGH / LOW", group=GV)
+bool showDeveloping = input.bool(false, "Developing pivots", group=GV)
+bool showMSS = input.bool(true, "Show MSS (FULL)", group=GV, tooltip="Hide FULL MSS labels, trigger connections and reference lines. An enabled SELECTED MSS remains independently visible.")
+bool showPath = input.bool(true, "Show selected MSS migration path", group=GV, tooltip="Connects only the authoritative ordered S (v2) or Q (v3) sequence of a selected MSS. No inferred FULL path is drawn.")
+string refMode = input.string("Latest or selected MSS", "Legacy v2 reference lines", options=["Off", "Latest or selected MSS", "All MSS"], group=GV, tooltip="Legacy payloads only. V3 FULL references end at the break; selected V3 references extend right.")
+bool showBrokenPrice = input.bool(true, "Broken pivot price label", group=GV)
+int brokenPriceOffset = input.int(5, "Selected broken pivot label offset (bars)", minval=1, maxval=50, group=GV, tooltip="Selected MSS only: place the reference-price label this many nominal chart intervals beyond the original triggering MRZ end (or the trigger time when unavailable). Market closures can reduce the visible candle gap. If the chart interval is unavailable, use the original anchor. FULL labels stay at their individual break endpoints.")
+bool showRoute = input.bool(false, "Zone route labels", group=GV)
+bool showDeviation = input.bool(false, "Near Miss % Deviation", group=GV)
+bool highlightSelected = input.bool(true, "Highlight selected zones", group=GV)
+
+string GE = "03 — Zone Extension"
+string nmExtension = input.string("Current bar close", "Near Miss extension", options=["Original duration", "Minimum chart intervals", "Current bar close"], group=GE, tooltip="Visual only. Current bar close extends historical Near Miss price bands to the latest chart bar's closing timestamp. Original duration shows the exported lifecycle.")
+int nmIntervals = input.int(5, "Near Miss minimum intervals", minval=1, maxval=500, group=GE, tooltip="Used only in Minimum chart intervals mode. Uses the nominal chart timeframe duration, not a count of trading-session candles. Does not shorten the recorded duration.")
+string mrzExtension = input.string("Minimum chart intervals", "Historical MRZ extension", options=["Original duration", "Minimum chart intervals", "Current bar close"], group=GE, tooltip="Visual only. Applies to historical BTD and STR MRZs. Active MRZs retain their existing right ray.")
+int mrzIntervals = input.int(5, "Historical MRZ minimum intervals", minval=1, maxval=500, group=GE, tooltip="Used only in Minimum chart intervals mode. Uses the nominal chart timeframe duration, not a count of trading-session candles. Does not shorten the recorded duration.")
+
+string GS = "04 — Appearance"
+color btdColor = input.color(#0D9488, "BTD MRZ", group=GS)
+color strColor = input.color(#DC2626, "STR MRZ", group=GS)
+color nmColor = input.color(#2563EB, "Near Miss", group=GS)
+color bullColor = input.color(#0D9488, "Bullish structure / MSS", group=GS)
+color bearColor = input.color(#DC2626, "Bearish structure / MSS", group=GS)
+int mrzAlpha = input.int(90, "MRZ fill transparency", minval=0, maxval=100, group=GS)
+int nmAlpha = input.int(94, "Near Miss fill transparency", minval=0, maxval=100, group=GS)
+string labelSize = input.string("Small", "Label size", options=["Tiny", "Small", "Normal"], group=GS)
+string tagSize = labelSize == "Tiny" ? size.tiny : labelSize == "Normal" ? size.normal : size.small
+// Only a display heuristic for label clearance, never a price/evidence calculation.
+float labelAtr = ta.atr(14)
+float labelPad = math.max(syminfo.mintick * 4, nz(labelAtr, syminfo.mintick * 20) * 0.15) * (labelSize == "Normal" ? 1.35 : labelSize == "Tiny" ? 0.75 : 1.0)
+int labelSpan = int(nz(timeframe.in_seconds(), 3600) * 1000 * 10)
+
+// Wire IDs are opaque canonical escaped tokens. The export uses a unique,
+// case-sensitive encoding; comparing those tokens is equivalent to comparing
+// decoded IDs. Never decode delimiters before splitting or decode twice.
+// Raw timestamps and records are retained alongside millisecond coordinates.
+type Zone
+    string id
+    string kind
+    string route
+    int occurred
+    int starts
+    int ends
+    float upper
+    float mid
+    float lower
+    string state
+    float deviation
+    string sourceScope
+    string checkpoint
+    string versionId
+    string raw
+
+type Pivot
+    string id
+    string zoneId
+    string cls
+    string maturity
+    int occurred
+    int confirmedAt
+    int knownAt
+    string anchorVersion
+    string confirmationVersion
+    string sourceScope
+    string checkpoint
+    string verification
+    string raw
+
+type Shift
+    string id
+    string direction
+    int occurred
+    string triggerZone
+    string triggerVersion
+    float triggerMid
+    string pivotId
+    string brokenZone
+    string brokenVersion
+    string brokenClass
+    int brokenAt
+    float brokenPrice
+    string raw
+
+// v3 records preserve source decimal and fractional time text alongside
+// the float and millisecond coordinates Pine uses for drawing.
+type CanonicalState
+    string id
+    int ordinal
+    string kind
+    int occurred
+    int micros
+    string occurredText
+    float lower
+    float mid
+    float upper
+    string lowerText
+    string midText
+    string upperText
+    string logicalId
+    string versionId
+    string publication
+    string observation
+    string raw
+
+type UnifiedMss
+    string id
+    string direction
+    int occurred
+    int micros
+    string occurredText
+    string trigger
+    string predecessor
+    string broken
+    string brokenClass
+    string confirmation
+    string comparison
+    string basis
+    string coverage
+    string detector
+    string raw
+
+type CanonicalSequence
+    string id
+    array<string> states
+
+type ProofLink
+    string id
+    string proofId
+    string lifecycle
+    int recordedMicros
+    string raw
+
+type MssLifecycle
+    string status
+    string invalidationId
+    int invalidatedAt
+    float invalidatingPrice
+
+type Payload
+    bool present
+    int schema
+    string mode
+    string symbol
+    string instrument
+    string qualifiedTicker
+    string evidenceScope
+    string checkpoint
+    string coverage
+    string selection
+    string focus
+    string origin
+    string latestMss
+    bool alternate
+    bool manual
+    array<Zone> zones
+    array<Pivot> pivots
+    array<Shift> shifts
+    array<string> sequence
+    map<string, int> zIndex
+    map<string, int> pIndex
+    map<string, int> mIndex
+    array<CanonicalState> states
+    array<UnifiedMss> unified
+    array<CanonicalSequence> sequences
+    array<ProofLink> links
+    map<string, int> cIndex
+    map<string, int> uIndex
+    map<string, int> qIndex
+    map<string, int> eIndex
+    map<string, MssLifecycle> lifecycle
+    string invalidationFocus
+
+type UnifiedDrawing
+    Payload source
+    UnifiedMss item
+    bool focused
+
+f_require(bool ok, string reason) =>
+    if not ok
+        runtime.error("EDGE ZM: " + reason)
+    ok
+
+f_has(string codes, string code) =>
+    str.contains("," + codes + ",", "," + code + ",")
+
+f_hasPrefix(string codes, string prefix) =>
+    bool found = false
+    for token in str.split(codes, ",")
+        if str.startswith(token, prefix)
+            found := true
+    found
+
+f_scope(string s) =>
+    s == "current" or s == "checkpoint" or s == "reconstructed"
+
+f_wire(string s) =>
+    // Validate the exact escape alphabet; a bare ~ is the only null token.
+    bool ok = s == "~" or (s != "" and str.match(s, "^([^%|~\\r\\n]|%25|%7C|%7E|%0D|%0A)+$") == s)
+    f_require(ok, "Malformed or empty wire field (reserved characters must be escaped).")
+    s
+
+f_fields(string row) =>
+    array<string> a = str.split(row, "|")
+    for item in a
+        f_wire(item)
+    a
+
+f_count(string s, string fieldName) =>
+    f_require(str.match(s, "^[0-9]+$") == s, "Invalid " + fieldName)
+    float n = str.tonumber(s)
+    f_require(not na(n) and n >= 0 and n <= 40960, "Invalid " + fieldName)
+    int(n)
+
+f_number(string s, string fieldName, bool nullable) =>
+    float n = na
+    if s == "~"
+        f_require(nullable, "Missing " + fieldName)
+    else
+        f_require(str.match(s, "^-?[0-9]+([.][0-9]+)?$") == s, "Invalid decimal: " + fieldName)
+        n := str.tonumber(s)
+        f_require(not na(n), "Invalid number: " + fieldName)
+    n
+
+f_time(string s, string fieldName, bool nullable) =>
+    int result = na
+    if s == "~"
+        f_require(nullable, "Missing " + fieldName)
+    else
+        string pattern = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?-04:00$"
+        f_require(str.match(s, pattern) == s, "Invalid UTC-4 timestamp: " + fieldName)
+        int yy = int(str.tonumber(str.substring(s, 0, 4)))
+        int mm = int(str.tonumber(str.substring(s, 5, 7)))
+        int dd = int(str.tonumber(str.substring(s, 8, 10)))
+        int hh = int(str.tonumber(str.substring(s, 11, 13)))
+        int mi = int(str.tonumber(str.substring(s, 14, 16)))
+        int ss = int(str.tonumber(str.substring(s, 17, 19)))
+        f_require(mm >= 1 and mm <= 12 and dd >= 1 and dd <= 31 and hh <= 23 and mi <= 59 and ss <= 59, "Invalid calendar time: " + fieldName)
+        int base = timestamp("UTC-4", yy, mm, dd, hh, mi, ss)
+        f_require(year(base, "UTC-4") == yy and month(base, "UTC-4") == mm and dayofmonth(base, "UTC-4") == dd, "Invalid calendar date: " + fieldName)
+        int millis = 0
+        if str.substring(s, 19, 20) == "."
+            string frac = str.substring(s, 20, str.length(s) - 6) + "000"
+            millis := int(str.tonumber(str.substring(frac, 0, 3)))
+        result := base + millis
+    result
+
+f_stripCR(string row) =>
+    // Use a regex to detect a literal CR at a record boundary. NEVER use
+    // str.replace_all(raw, "\r", ""): Pine interprets that as literal r.
+    string cr = str.match(row, "\\r$")
+    cr != "" and not na(cr) ? str.substring(row, 0, str.length(row) - str.length(cr)) : row
+
+f_ticker(string symbol, string qualified) =>
+    string actual = ticker.standard(syminfo.tickerid)
+    bool alt = false
+    bool manual = false
+    if qualified == "~"
+        string required = symbol + "=" + actual
+        f_require(manualMatch == required, "No qualified ticker. Verify the instrument and enter " + required + " in Confirm unmapped instrument.")
+        manual := true
+    else
+        f_require(str.match(qualified, "^[^:]+:[^:]+$") == qualified, "Invalid qualified ticker.")
+        if str.upper(qualified) != str.upper(actual)
+            array<string> parts = str.split(qualified, ":")
+            bool sameTicker = str.upper(array.get(parts, 1)) == str.upper(syminfo.ticker)
+            bool equityChart = syminfo.type == "stock" or syminfo.type == "fund"
+            f_require(alternateFeed and sameTicker and equityChart, "Instrument mismatch: " + qualified + " vs " + actual)
+            alt := true
+    [alt, manual]
+
+// Compare validated decimal strings without Pine's rounded float comparisons.
+// Normalize signed zero, leading zeros and fractional trailing zeros.
+f_decParts(string value) =>
+    bool neg = str.startswith(value, "-")
+    string absText = neg ? str.substring(value, 1) : value
+    array<string> parts = str.split(absText, ".")
+    string whole = array.get(parts, 0)
+    string frac = array.size(parts) == 2 ? array.get(parts, 1) : ""
+    while str.length(whole) > 1 and str.startswith(whole, "0")
+        whole := str.substring(whole, 1)
+    while str.length(frac) > 0 and str.endswith(frac, "0")
+        frac := str.substring(frac, 0, str.length(frac) - 1)
+    neg := neg and (whole != "0" or frac != "")
+    [neg, whole, frac]
+
+f_digit(string value, int i) =>
+    i < str.length(value) ? int(str.tonumber(str.substring(value, i, i + 1))) : 0
+
+f_decimalCmp(string left, string right) =>
+    [ln, lw, lf] = f_decParts(left)
+    [rn, rw, rf] = f_decParts(right)
+    int result = 0
+    if ln != rn
+        result := ln ? -1 : 1
+    else
+        int mag = 0
+        if str.length(lw) != str.length(rw)
+            mag := str.length(lw) > str.length(rw) ? 1 : -1
+        else
+            for i = 0 to str.length(lw) - 1
+                int a = f_digit(lw, i)
+                int b = f_digit(rw, i)
+                if a != b
+                    mag := a > b ? 1 : -1
+                    break
+        int width = math.max(str.length(lf), str.length(rf))
+        if mag == 0 and width > 0
+            for i = 0 to width - 1
+                int a = f_digit(lf, i)
+                int b = f_digit(rf, i)
+                if a != b
+                    mag := a > b ? 1 : -1
+                    break
+        result := ln ? -mag : mag
+    result
+
+f_zone(array<string> a, int schema, string row, string envelopeScope, string envelopeCheckpoint) =>
+    int o = schema >= 2 ? 1 : 0
+    f_require(array.size(a) == (schema >= 2 ? 15 : 11), "Wrong Z field count.")
+    string id = array.get(a, o)
+    string kind = array.get(a, o + 1)
+    string route = array.get(a, o + 2)
+    int occurred = f_time(array.get(a, o + 3), "zone occurrence", false)
+    int starts = f_time(array.get(a, o + 4), "zone start", false)
+    int ends = f_time(array.get(a, o + 5), "zone end", true)
+    float upper = f_number(array.get(a, o + 6), "upper bound", false)
+    float mid = f_number(array.get(a, o + 7), "midpoint", false)
+    float lower = f_number(array.get(a, o + 8), "lower bound", false)
+    string state = array.get(a, o + 9)
+    float dev = f_number(array.get(a, o + 10), "deviation", true)
+    string sourceScope = schema >= 2 ? array.get(a, 12) : envelopeScope
+    string cp = schema >= 2 ? array.get(a, 13) : envelopeCheckpoint
+    string versionId = schema >= 2 ? array.get(a, 14) : "~"
+    f_require(id != "~" and (str.startswith(id, "m:") or str.startswith(id, "n:") or str.startswith(id, "e:")), "Invalid zone ID.")
+    f_require(kind == "MRZ" or kind == "NM", "Unsupported zone kind.")
+    f_require(route == "BTD" or route == "STR", "Unsupported zone route.")
+    bool geometryOk = schema >= 3 ? f_decimalCmp(array.get(a, o + 6), array.get(a, o + 8)) > 0 and f_decimalCmp(array.get(a, o + 7), array.get(a, o + 8)) >= 0 and f_decimalCmp(array.get(a, o + 7), array.get(a, o + 6)) <= 0 : upper > lower and mid >= lower and mid <= upper
+    f_require(geometryOk, "Invalid zone geometry: " + id)
+    f_require(na(ends) or ends >= starts, "Zone end precedes start.")
+    f_require(kind == "MRZ" ? (state == "active" or state == "historical" or state == "~") and na(dev) : state == "~" and (na(dev) or dev >= 0), "Invalid zone lifecycle/deviation: " + id)
+    f_require(state != "active" or na(ends), "Active zone has a recorded end.")
+    if schema >= 2
+        f_require(f_scope(sourceScope), "Invalid Z source scope.")
+        f_require(sourceScope != "checkpoint" or cp != "~", "Missing Z checkpoint.")
+    Zone.new(id, kind, route, occurred, starts, ends, upper, mid, lower, state, dev, sourceScope, cp, versionId, row)
+
+f_pivot(array<string> a, string row) =>
+    f_require(array.size(a) == 13, "Wrong P field count.")
+    string id = array.get(a, 1)
+    string zid = array.get(a, 2)
+    string cls = array.get(a, 3)
+    string maturity = array.get(a, 4)
+    int occurred = f_time(array.get(a, 5), "pivot occurrence", false)
+    int confirmedAt = f_time(array.get(a, 6), "confirming-state occurrence", true)
+    int knownAt = f_time(array.get(a, 7), "confirmation first known", true)
+    string anchor = array.get(a, 8)
+    string confirmer = array.get(a, 9)
+    string sc = array.get(a, 10)
+    string cp = array.get(a, 11)
+    string verification = array.get(a, 12)
+    bool highFamily = cls == "HIGH" or cls == "HH" or cls == "LH"
+    bool lowFamily = cls == "LOW" or cls == "HL" or cls == "LL"
+    f_require(highFamily or lowFamily, "Unsupported pivot classification.")
+    f_require(id == "p:" + zid + (highFamily ? ":high" : ":low") and zid != "~", "Invalid pivot identity.")
+    f_require(maturity == "confirmed" or maturity == "developing", "Unsupported pivot maturity.")
+    f_require(maturity != "developing" or (na(confirmedAt) and na(knownAt) and confirmer == "~"), "Developing pivot has confirmation fields.")
+    f_require(na(confirmedAt) or confirmedAt >= occurred, "Pivot confirmation precedes occurrence.")
+    f_require(f_scope(sc) and (sc != "checkpoint" or cp != "~"), "Invalid pivot scope/checkpoint.")
+    f_require(verification == "verified_inputs" or verification == "partial" or verification == "native_unsealed", "Unsupported pivot verification.")
+    Pivot.new(id, zid, cls, maturity, occurred, confirmedAt, knownAt, anchor, confirmer, sc, cp, verification, row)
+
+f_shift(array<string> a, string row, string coverage) =>
+    f_require(array.size(a) == 20, "Wrong M field count.")
+    string id = array.get(a, 1)
+    string direction = array.get(a, 2)
+    int occurred = f_time(array.get(a, 3), "MSS occurrence", false)
+    string tz = array.get(a, 4)
+    string tv = array.get(a, 5)
+    float tm = f_number(array.get(a, 6), "trigger midpoint", true)
+    string pid = array.get(a, 8)
+    string bz = array.get(a, 9)
+    string bv = array.get(a, 10)
+    string bc = array.get(a, 11)
+    int bt = f_time(array.get(a, 12), "broken pivot occurrence", true)
+    float bp = f_number(array.get(a, 13), "broken reference price", true)
+    int confirmAt = f_time(array.get(a, 16), "broken pivot confirming-state occurrence", true)
+    f_require(str.startswith(id, "mss:") and str.length(id) > 4 and array.get(a, 7) != "~", "Invalid MSS or consumed pivot identity.")
+    f_require(direction == "bullish" or direction == "bearish", "Invalid MSS direction.")
+    f_require(bc == (direction == "bullish" ? "LH" : "HL"), "MSS direction/pivot mismatch.")
+    f_require(array.get(a, 19) == "verified" and array.get(a, 18) != "~" and array.get(a, 17) != "~", "MSS lacks sealed verification.")
+    f_require(tz != "~" and tv != "~" and pid != "~" and bz != "~" and bv != "~", "MSS immutable references unavailable.")
+    f_require(pid == "p:" + bz + (bc == "LH" ? ":high" : ":low"), "Broken pivot identity mismatch.")
+    f_require(not na(tm) or f_has(coverage, "mss_midpoint_unavailable"), "Missing MSS midpoint without coverage.")
+    f_require((not na(bt) and not na(bp)) or f_has(coverage, "mss_broken_reference_unavailable"), "Missing broken reference without coverage.")
+    f_require(na(bt) or bt <= occurred, "Broken pivot occurs after MSS.")
+    f_require(na(confirmAt) or (confirmAt <= occurred and (na(bt) or confirmAt >= bt)), "Invalid broken pivot confirmation time.")
+    Shift.new(id, direction, occurred, tz, tv, tm, pid, bz, bv, bc, bt, bp, row)
+
+// Exact ordering uses microseconds; drawing xloc.bar_time is millisecond only.
+f_micros(string value, string fieldName) =>
+    int ms = f_time(value, fieldName, false)
+    int tail = 0
+    if str.substring(value, 19, 20) == "."
+        string frac = str.substring(value, 20, str.length(value) - 6) + "000000"
+        tail := int(str.tonumber(str.substring(frac, 3, 6)))
+    ms * 1000 + tail
+
+f_positiveInt(string value, string fieldName) =>
+    f_require(str.match(value, "^[0-9]+$") == value, "Invalid " + fieldName)
+    float n = str.tonumber(value)
+    f_require(not na(n) and n >= 1 and n <= 9007199254740991, "Invalid " + fieldName)
+    int(n)
+
+f_canonical(array<string> a, string row, string symbol) =>
+    f_require(array.size(a) == 13, "Wrong C field count.")
+    string id = array.get(a, 1)
+    int ordinal = f_positiveInt(array.get(a, 2), "canonical sequence number")
+    string kind = array.get(a, 3)
+    string stamp = array.get(a, 4)
+    int occurred = f_time(stamp, "C occurrence", false)
+    int micros = f_micros(stamp, "C occurrence")
+    string lo = array.get(a, 5)
+    string md = array.get(a, 6)
+    string hi = array.get(a, 7)
+    string tick = array.get(a, 8)
+    float lower = f_number(lo, "C lower bound", false)
+    float mid = f_number(md, "C midpoint", false)
+    float upper = f_number(hi, "C upper bound", false)
+    float tickValue = f_number(tick, "C trigger tick", false)
+    string logical = array.get(a, 9)
+    string version = array.get(a, 10)
+    string publication = array.get(a, 11)
+    string observation = array.get(a, 12)
+    f_require(kind == "MRZ_ACTIVATED" or kind == "MRZ_MIGRATED", "Unsupported C event kind.")
+    f_require(id != "~" and (str.startswith(id, symbol + ":") or (version != "~" and id == "v:" + version)), "C identity or instrument mismatch.")
+    f_require(f_decimalCmp(lo, hi) < 0 and f_decimalCmp(lo, md) <= 0 and f_decimalCmp(md, hi) <= 0 and f_decimalCmp(tick, "0") > 0, "Invalid C geometry/tick.")
+    if publication != "~"
+        f_positiveInt(publication, "CEL publication number")
+    CanonicalState.new(id, ordinal, kind, occurred, micros, stamp, lower, mid, upper, lo, md, hi, logical, version, publication, observation, row)
+
+f_unified(array<string> a, string row) =>
+    f_require(array.size(a) == 13, "Wrong U field count.")
+    string id = array.get(a, 1)
+    string direction = array.get(a, 2)
+    string stamp = array.get(a, 3)
+    string brokenClass = array.get(a, 7)
+    string basis = array.get(a, 10)
+    string coverage = array.get(a, 11)
+    string detector = array.get(a, 12)
+    f_require(str.startswith(id, "mss:") and str.length(id) > 4, "Invalid U identity.")
+    f_require(direction == "bullish" or direction == "bearish", "Invalid U direction.")
+    f_require(brokenClass == (direction == "bullish" ? "LH" : "HL"), "U direction/pivot mismatch.")
+    f_require(basis == "chronological_projection" or basis == "sealed_proof", "Unsupported U evidence basis.")
+    bool coverageOk = coverage == "available_canonical_prefix" or (basis == "sealed_proof" and coverage == "retained_sealed_proof_current_chain_unresolved")
+    f_require(coverageOk and detector != "~", "Invalid U coverage/detector.")
+    UnifiedMss.new(id, direction, f_time(stamp, "U occurrence", false), f_micros(stamp, "U occurrence"), stamp, array.get(a, 4), array.get(a, 5), array.get(a, 6), brokenClass, array.get(a, 8), array.get(a, 9), basis, coverage, detector, row)
+
+f_cState(Payload p, string id) =>
+    f_require(map.contains(p.cIndex, id), "Missing C reference: " + id)
+    array.get(p.states, map.get(p.cIndex, id))
+
+f_qSequence(Payload p, string id) =>
+    f_require(map.contains(p.qIndex, id), "Missing Q for " + id)
+    array.get(p.sequences, map.get(p.qIndex, id))
+
+f_eLink(Payload p, string id) =>
+    f_require(map.contains(p.eIndex, id), "Missing E for " + id)
+    array.get(p.links, map.get(p.eIndex, id))
+
+f_proof(Payload p, string id) =>
+    f_require(map.contains(p.mIndex, id), "Missing linked M proof: " + id)
+    array.get(p.shifts, map.get(p.mIndex, id))
+
+f_before(CanonicalState a, CanonicalState b) =>
+    a.ordinal < b.ordinal and a.micros < b.micros
+
+// M is still the immutable legacy proof. V3 verifies its exact linkage to
+// canonical state evidence; a chronological projection never acquires a seal.
+f_validateProof(Payload p, UnifiedMss u, CanonicalState trigger, CanonicalState broken, CanonicalState confirmation, ProofLink link) =>
+    Shift m = f_proof(p, link.proofId)
+    array<string> a = str.split(m.raw, "|")
+    f_require(trigger.logicalId != "~" and broken.logicalId != "~" and confirmation.logicalId != "~" and trigger.versionId != "~" and broken.versionId != "~" and confirmation.versionId != "~", "Sealed C references unavailable.")
+    f_require(trigger.id == "v:" + trigger.versionId and broken.id == "v:" + broken.versionId and confirmation.id == "v:" + confirmation.versionId, "Sealed proof requires pinned C versions.")
+    f_require(m.direction == u.direction and m.brokenClass == u.brokenClass and f_micros(array.get(a, 3), "M occurrence") == u.micros, "E/M direction or occurrence mismatch.")
+    f_require(m.triggerZone == "m:" + trigger.logicalId and m.triggerVersion == trigger.versionId and m.brokenZone == "m:" + broken.logicalId and m.brokenVersion == broken.versionId, "E/M canonical identity mismatch.")
+    f_require(array.get(a, 14) == "m:" + confirmation.logicalId and array.get(a, 15) == confirmation.versionId and f_micros(array.get(a, 16), "M confirmation") == confirmation.micros, "E/M confirmation mismatch.")
+    f_require(array.get(a, 6) != "~" and array.get(a, 13) != "~" and f_decimalCmp(array.get(a, 6), trigger.midText) == 0 and f_decimalCmp(array.get(a, 13), broken.midText) == 0 and f_micros(array.get(a, 12), "M broken occurrence") == broken.micros, "E/M immutable price or time mismatch.")
+    f_require(link.recordedMicros >= u.micros and link.lifecycle != "~", "Invalid E seal metadata.")
+    if p.mode == "SELECTED"
+        f_require(p.evidenceScope == "checkpoint" and p.checkpoint == array.get(a, 18), "Selected seal checkpoint mismatch.")
+    true
+
+f_validateV3(Payload p, int expectedU) =>
+    f_require(p.origin == "~", "V3 origin must be null; use Q.")
+    f_require(array.size(p.unified) == expectedU and array.size(p.sequences) == expectedU, "V3 U/Q count mismatch.")
+    if expectedU == 0
+        f_require(p.latestMss == "~", "Latest MSS without U.")
+    else
+        UnifiedMss last = array.get(p.unified, expectedU - 1)
+        f_require(p.latestMss == last.id, "Latest MSS header does not match U order.")
+    if p.mode == "FULL"
+        f_require(p.selection == "~" and p.focus == "~", "Unexpected FULL v3 selection metadata.")
+    else
+        f_require(p.selection == "MSS" and expectedU == 1 and p.focus == p.latestMss, "V3 SELECTED requires exactly one focused MSS.")
+    map<string, bool> referencedC = map.new<string, bool>()
+    map<string, bool> referencedM = map.new<string, bool>()
+    int previousTime = na
+    for u in p.unified
+        CanonicalState trigger = f_cState(p, u.trigger)
+        CanonicalState preceding = f_cState(p, u.predecessor)
+        CanonicalState broken = f_cState(p, u.broken)
+        CanonicalState confirmation = f_cState(p, u.confirmation)
+        CanonicalState comparison = f_cState(p, u.comparison)
+        f_require(trigger.kind == "MRZ_MIGRATED" and trigger.micros == u.micros, "U trigger occurrence/kind mismatch.")
+        f_require(na(previousTime) or u.micros >= previousTime, "U events not in occurrence order.")
+        previousTime := u.micros
+        f_require(f_before(comparison, broken) and f_before(broken, confirmation) and f_before(confirmation, trigger) and f_before(preceding, trigger) and confirmation.ordinal <= preceding.ordinal, "Invalid U pivot/confirmation chronology.")
+        bool bullish = u.direction == "bullish"
+        int tr = f_decimalCmp(trigger.midText, broken.midText)
+        int pr = f_decimalCmp(preceding.midText, broken.midText)
+        int cmp = f_decimalCmp(broken.midText, comparison.midText)
+        f_require(bullish ? tr > 0 and pr <= 0 and cmp < 0 : tr < 0 and pr >= 0 and cmp > 0, "U reference or first-crossing geometry mismatch.")
+        CanonicalSequence q = f_qSequence(p, u.id)
+        int n = array.size(q.states)
+        f_require(n >= 2, "Q too short.")
+        f_require(array.get(q.states, n - 1) == u.trigger and array.get(q.states, n - 2) == u.predecessor, "Q does not end in explicit predecessor and trigger.")
+        map<string, bool> seen = map.new<string, bool>()
+        int lastOrdinal = 0
+        int lastTime = na
+        for cid in q.states
+            CanonicalState c = f_cState(p, cid)
+            f_require(not map.contains(seen, cid) and c.ordinal > lastOrdinal and (na(lastTime) or c.micros > lastTime), "Duplicate or unordered Q state.")
+            map.put(seen, cid, true)
+            map.put(referencedC, cid, true)
+            lastOrdinal := c.ordinal
+            lastTime := c.micros
+            if u.basis == "sealed_proof"
+                f_require(c.versionId != "~" and c.id == "v:" + c.versionId and c.logicalId != "~" and c.publication != "~", "Sealed Q requires pinned canonical evidence.")
+        f_require(map.contains(seen, u.comparison) and map.contains(seen, u.broken) and map.contains(seen, u.confirmation), "Q lacks comparison, broken or confirming state.")
+        if u.basis == "sealed_proof"
+            ProofLink e = f_eLink(p, u.id)
+            f_require(not map.contains(referencedM, e.proofId), "M proof reused by multiple U records.")
+            f_validateProof(p, u, trigger, broken, confirmation, e)
+            map.put(referencedM, e.proofId, true)
+        else
+            f_require(not map.contains(p.eIndex, u.id), "Chronological U must not claim E/M proof.")
+            f_require(p.schema >= 4 or p.mode != "SELECTED" or p.evidenceScope != "checkpoint", "Chronological U cannot claim checkpoint-only scope.")
+            if p.schema >= 4 and p.evidenceScope == "checkpoint"
+                for cid in q.states
+                    CanonicalState c = f_cState(p, cid)
+                    f_require(c.versionId != "~" and c.logicalId != "~" and c.publication != "~", "Checkpoint U requires pinned C evidence.")
+                    array<string> ck = str.split(p.checkpoint, ":")
+                    f_require(array.size(ck) == 2 and f_count(c.publication, "C publication") <= f_count(array.get(ck, 1), "checkpoint"), "C exceeds export checkpoint.")
+    f_require(map.size(referencedC) == array.size(p.states), "Unreferenced C record.")
+    f_require(map.size(referencedM) == array.size(p.shifts) and map.size(referencedM) == array.size(p.links), "Unreferenced or duplicate E/M proof.")
+    // Z governs lifecycle and drawable zones; C is immutable MSS path evidence.
+    // Selected Z records must be MRZs associated with its Q; projection gaps
+    // are allowed by the producer contract, so never invent missing Z geometry.
+    if p.mode == "SELECTED"
+        for zone in p.zones
+            bool found = false
+            for c in p.states
+                bool identityMatches = (c.logicalId != "~" and zone.id == "m:" + c.logicalId) or zone.id == "n:" + c.id
+                if identityMatches
+                    array<string> za = str.split(zone.raw, "|")
+                    bool geometryMatches = f_decimalCmp(array.get(za, 7), c.upperText) == 0 and f_decimalCmp(array.get(za, 8), c.midText) == 0 and f_decimalCmp(array.get(za, 9), c.lowerText) == 0
+                    found := zone.kind == "MRZ" and geometryMatches and f_micros(array.get(za, 5), "Z start") == c.micros and (zone.versionId == "~" or zone.versionId == c.versionId)
+                    if found
+                        break
+            f_require(found, "Selected Z does not match its canonical Q evidence.")
+    true
+
+f_empty() =>
+    Payload.new(false, 0, "", "", "~", "~", "", "~", "~", "~", "~", "~", "~", false, false, array.new<Zone>(), array.new<Pivot>(), array.new<Shift>(), array.new<string>(), map.new<string, int>(), map.new<string, int>(), map.new<string, int>(), array.new<CanonicalState>(), array.new<UnifiedMss>(), array.new<CanonicalSequence>(), array.new<ProofLink>(), map.new<string, int>(), map.new<string, int>(), map.new<string, int>(), map.new<string, int>(), map.new<string, MssLifecycle>(), "~")
+
+f_parse(string raw, string expected) =>
+    Payload p = f_empty()
+    f_require(str.length(raw) <= 40960, "Oversized " + expected + " input (40,960 characters maximum).")
+    if raw != ""
+        p.present := true
+        // Accept a single final LF (or CRLF), not interior blank lines.
+        string body = str.endswith(raw, "\n") ? str.substring(raw, 0, str.length(raw) - 1) : raw
+        array<string> rows = str.split(body, "\n")
+        string hrow = f_stripCR(array.get(rows, 0))
+        array<string> h = f_fields(hrow)
+        f_require(array.size(h) >= 2, "Incomplete header.")
+        f_require(array.get(h, 0) == "EDGEZM", "Wrong export magic.")
+        string ver = array.get(h, 1)
+        f_require(ver == "1" or ver == "2" or ver == "3" or ver == "4", "Unsupported schema version. Use EDGEZM v1/v2/v3/v4.")
+        p.schema := ver == "1" ? 1 : ver == "2" ? 2 : ver == "3" ? 3 : 4
+        f_require(array.size(h) == (p.schema == 1 ? 12 : p.schema == 2 ? 18 : p.schema == 3 ? 22 : 24), "Wrong header field count.")
+        p.mode := array.get(h, 2)
+        p.symbol := array.get(h, 3)
+        p.instrument := array.get(h, 4)
+        p.qualifiedTicker := array.get(h, 5)
+        p.evidenceScope := array.get(h, 6)
+        p.checkpoint := array.get(h, 7)
+        p.coverage := array.get(h, 11)
+        f_require(p.mode == expected, "Paste " + p.mode + " into its matching input.")
+        f_require(p.symbol != "~", "Missing EDGE symbol.")
+        f_require(expected == "FULL" ? (p.evidenceScope == "latest" or (p.schema == 4 and p.evidenceScope == "checkpoint")) : f_scope(p.evidenceScope), "Invalid envelope scope.")
+        f_require(p.evidenceScope != "checkpoint" or p.checkpoint != "~", "Missing envelope checkpoint.")
+        int nativeCutoff = f_time(array.get(h, 8), "native cutoff", true)
+        int exportAt = f_time(array.get(h, 9), "export timestamp", false)
+        int nz = f_count(array.get(h, 10), "zone count")
+        int np = 0
+        int nm = 0
+        int nu = 0
+        int nc = 0
+        int nq = 0
+        int ne = 0
+        int nl = 0
+        if p.schema >= 2
+            np := f_count(array.get(h, 12), "pivot count")
+            nm := f_count(array.get(h, 13), "MSS count")
+            p.selection := array.get(h, 14)
+            p.focus := array.get(h, 15)
+            p.origin := array.get(h, 16)
+            p.latestMss := array.get(h, 17)
+        if p.schema >= 3
+            nu := nm
+            nc := f_count(array.get(h, 18), "C count")
+            nq := f_count(array.get(h, 19), "Q count")
+            ne := f_count(array.get(h, 20), "E count")
+            nm := f_count(array.get(h, 21), "M proof count")
+        if p.schema == 4
+            nl := f_count(array.get(h, 22), "L count")
+            p.invalidationFocus := array.get(h, 23)
+        [isAlt, isManual] = f_ticker(p.symbol, p.qualifiedTicker)
+        p.alternate := isAlt
+        p.manual := isManual
+        int phase = 0
+        bool hasS = false
+        if array.size(rows) > 1
+            for i = 1 to array.size(rows) - 1
+                string row = f_stripCR(array.get(rows, i))
+                f_require(row != "", "Unexpected blank record.")
+                array<string> a = f_fields(row)
+                string tag = p.schema == 1 ? "Z" : array.get(a, 0)
+                if tag == "Z"
+                    f_require(phase == 0, "Z record appears after structural records.")
+                    Zone z = f_zone(a, p.schema, row, p.evidenceScope, p.checkpoint)
+                    f_require(not map.contains(p.zIndex, z.id), "Duplicate Z identity.")
+                    map.put(p.zIndex, z.id, array.size(p.zones))
+                    array.push(p.zones, z)
+                else if tag == "P"
+                    f_require(phase <= 1, "P record appears after MSS/sequence records.")
+                    phase := 1
+                    Pivot pv = f_pivot(a, row)
+                    f_require(not map.contains(p.pIndex, pv.id), "Duplicate P identity.")
+                    map.put(p.pIndex, pv.id, array.size(p.pivots))
+                    array.push(p.pivots, pv)
+                else if tag == "M"
+                    f_require(phase <= 2, "M record appears after sequence record.")
+                    phase := 2
+                    Shift ms = f_shift(a, row, p.coverage)
+                    f_require(not map.contains(p.mIndex, ms.id), "Duplicate M identity.")
+                    map.put(p.mIndex, ms.id, array.size(p.shifts))
+                    array.push(p.shifts, ms)
+                else if tag == "C"
+                    f_require(p.schema >= 3 and phase <= 3, "Unexpected C record order/version.")
+                    phase := 3
+                    CanonicalState c = f_canonical(a, row, p.symbol)
+                    f_require(not map.contains(p.cIndex, c.id), "Duplicate C identity.")
+                    map.put(p.cIndex, c.id, array.size(p.states))
+                    array.push(p.states, c)
+                else if tag == "U"
+                    f_require(p.schema >= 3 and phase <= 4, "Unexpected U record order/version.")
+                    phase := 4
+                    UnifiedMss u = f_unified(a, row)
+                    f_require(not map.contains(p.uIndex, u.id), "Duplicate U identity.")
+                    map.put(p.uIndex, u.id, array.size(p.unified))
+                    array.push(p.unified, u)
+                else if tag == "Q"
+                    f_require(p.schema >= 3 and phase <= 5 and array.size(a) >= 3, "Unexpected/incomplete Q record.")
+                    phase := 5
+                    string uid = array.get(a, 1)
+                    int n = f_count(array.get(a, 2), "Q state count")
+                    f_require(n >= 2 and array.size(a) == n + 3 and not map.contains(p.qIndex, uid) and map.contains(p.uIndex, uid), "Invalid Q identity/count.")
+                    array<string> ids = array.new<string>()
+                    for j = 3 to array.size(a) - 1
+                        array.push(ids, array.get(a, j))
+                    map.put(p.qIndex, uid, array.size(p.sequences))
+                    array.push(p.sequences, CanonicalSequence.new(uid, ids))
+                else if tag == "E"
+                    f_require(p.schema >= 3 and phase <= 6 and array.size(a) == 5, "Unexpected/incomplete E record.")
+                    phase := 6
+                    string uid = array.get(a, 1)
+                    string mid = array.get(a, 2)
+                    f_require(map.contains(p.uIndex, uid) and map.contains(p.mIndex, mid) and not map.contains(p.eIndex, uid), "Invalid or duplicate E identity.")
+                    map.put(p.eIndex, uid, array.size(p.links))
+                    array.push(p.links, ProofLink.new(uid, mid, array.get(a, 3), f_micros(array.get(a, 4), "E recorded timestamp"), row))
+                else if tag == "L"
+                    f_require(p.schema == 4 and phase <= 7 and array.size(a) == 12, "Unexpected/incomplete L record.")
+                    phase := 7
+                    string uid = array.get(a, 1)
+                    string status = array.get(a, 2)
+                    string iid = array.get(a, 4)
+                    f_require(map.contains(p.uIndex, uid) and not map.contains(p.lifecycle, uid), "Invalid lifecycle identity.")
+                    f_require(status == "INTACT" or status == "INVALIDATED" or status == "UNRESOLVED", "Invalid MSS lifecycle state.")
+                    if array.get(a, 3) != "~"
+                        f_count(array.get(a, 3), "lifecycle duration")
+                    int invalidatedAt = na
+                    float invalidatingPrice = na
+                    if status == "INVALIDATED"
+                        UnifiedMss original = array.get(p.unified, map.get(p.uIndex, uid))
+                        CanonicalState broken = f_cState(p, original.broken)
+                        f_require(str.startswith(iid, "mss-invalidation:") and str.startswith(array.get(a, 5), p.symbol + ":") and array.get(a, 6) != "~" and array.get(a, 7) != "~", "Missing invalidation identity.")
+                        invalidatedAt := f_time(array.get(a, 8), "invalidation occurrence", false)
+                        f_require(f_micros(array.get(a, 8), "invalidation occurrence") > original.micros, "Invalidation must follow original MSS.")
+                        int comparison = f_decimalCmp(array.get(a, 9), broken.midText)
+                        f_require(original.direction == "bullish" ? comparison < 0 : comparison > 0, "Invalidation reference mismatch.")
+                        invalidatingPrice := str.tonumber(array.get(a, 9))
+                        f_require(not na(invalidatingPrice), "Invalid invalidating migration midpoint.")
+                        int publication = f_count(array.get(a, 10), "invalidation publication")
+                        f_time(array.get(a, 11), "invalidation publication time", false)
+                        if p.checkpoint != "~"
+                            array<string> ck = str.split(p.checkpoint, ":")
+                            f_require(array.size(ck) == 2 and publication <= f_count(array.get(ck, 1), "checkpoint"), "Invalidation exceeds export checkpoint.")
+                    else
+                        for j = 4 to 11
+                            f_require(array.get(a, j) == "~", "Intact/unresolved MSS must not claim invalidation evidence.")
+                    if p.invalidationFocus != "~" and p.invalidationFocus == iid
+                        f_require(p.focus == uid and p.mode == "SELECTED", "Invalidation focus must match its MSS.")
+                    for priorId in map.keys(p.lifecycle)
+                        MssLifecycle prior = map.get(p.lifecycle, priorId)
+                        f_require(iid == "~" or iid != prior.invalidationId, "Duplicate invalidation identity.")
+                    map.put(p.lifecycle, uid, MssLifecycle.new(status, iid, invalidatedAt, invalidatingPrice))
+                else if tag == "S"
+                    f_require(p.schema == 2 and phase <= 2 and not hasS and array.size(a) >= 3, "Duplicate or incomplete S record.")
+                    phase := 3
+                    hasS := true
+                    f_require(array.get(a, 1) == p.focus, "S focus differs from header.")
+                    int n = f_count(array.get(a, 2), "sequence count")
+                    f_require(array.size(a) == n + 3, "S count mismatch.")
+                    map<string, bool> seen = map.new<string, bool>()
+                    if n > 0
+                        for j = 3 to array.size(a) - 1
+                            string zid = array.get(a, j)
+                            f_require(zid != "~" and not map.contains(seen, zid), "Duplicate/invalid S identity.")
+                            map.put(seen, zid, true)
+                            array.push(p.sequence, zid)
+                else
+                    runtime.error("EDGE ZM: Unknown record type: " + tag)
+        f_require(array.size(p.zones) == nz and array.size(p.pivots) == np and array.size(p.shifts) == nm, "Record totals disagree with header. Check for truncation.")
+        if p.schema >= 3
+            f_require(array.size(p.states) == nc and array.size(p.unified) == nu and array.size(p.sequences) == nq and array.size(p.links) == ne, "V3 record totals disagree with header.")
+            f_validateV3(p, nu)
+            if p.schema == 4
+                f_require(map.size(p.lifecycle) == nl and nl == nu, "V4 lifecycle record totals disagree with header.")
+                if p.invalidationFocus != "~"
+                    f_require(map.contains(p.lifecycle, p.focus), "Missing selected invalidation.")
+                    MssLifecycle focused = map.get(p.lifecycle, p.focus)
+                    f_require(focused.invalidationId == p.invalidationFocus, "Selected invalidation identity mismatch.")
+            for pv in p.pivots
+                if map.contains(p.zIndex, pv.zoneId)
+                    Zone zone = array.get(p.zones, map.get(p.zIndex, pv.zoneId))
+                    f_require(zone.kind == "MRZ", "Pivot attached to Near Miss.")
+                else
+                    f_require(f_has(p.coverage, "sequence_zone_unavailable") or f_has(p.coverage, "structural_classification_unavailable"), "Pivot has no exported MRZ.")
+        else if p.schema == 1
+            f_require(expected != "SELECTED" or nz == 1, "V1 SELECTED requires exactly one zone.")
+            if expected == "SELECTED"
+                Zone z = array.get(p.zones, 0)
+                p.selection := z.kind
+                p.focus := z.id
+        else
+            if nm == 0
+                f_require(p.latestMss == "~", "Latest MSS ID without an M record.")
+            else
+                Shift lastM = array.get(p.shifts, nm - 1)
+                f_require(p.latestMss == lastM.id, "Latest MSS header does not match canonical record order.")
+            if expected == "FULL"
+                f_require(not hasS and p.selection != "MRZ" and p.selection != "NM" and p.selection != "MSS" and p.focus == "~" and p.origin == "~", "Unexpected FULL selection metadata.")
+            else if p.selection == "MRZ" or p.selection == "NM"
+                f_require(nz == 1 and not hasS and p.origin == "~", "Single-zone SELECTED has invalid cardinality.")
+                Zone z = array.get(p.zones, 0)
+                f_require(z.kind == p.selection and z.id == p.focus, "Selected zone does not match focus.")
+                f_require(p.selection != "NM" or (np == 0 and nm == 0), "NM cannot carry structural records.")
+                f_require(p.selection != "MRZ" or nm <= 1, "Single MRZ has multiple MSS records.")
+                for ms in p.shifts
+                    f_require(ms.triggerZone == z.id and ms.triggerVersion == z.versionId, "Attached MSS is not from the selected MRZ version.")
+            else if p.selection == "MSS"
+                f_require(p.evidenceScope == "checkpoint" and nm == 1 and hasS and p.focus == p.latestMss, "MSS bundle must have one focused sealed M and one S.")
+                Shift ms = array.get(p.shifts, 0)
+                int sn = array.size(p.sequence)
+                f_require(sn > 0 or f_has(p.coverage, "sequence_trigger_unavailable"), "Empty S without trigger coverage.")
+                if sn > 0
+                    f_require(array.get(p.sequence, sn - 1) == ms.triggerZone, "S does not end with the triggering MRZ.")
+                    f_require(p.origin == "~" ? f_has(p.coverage, "sequence_origin_unresolved") : p.origin == array.get(p.sequence, 0), "S origin mismatch.")
+                int zi = 0
+                for zid in p.sequence
+                    if map.contains(p.zIndex, zid)
+                        f_require(zi < nz, "S has unexpected drawable zone.")
+                        Zone z = array.get(p.zones, zi)
+                        f_require(z.id == zid and z.kind == "MRZ", "Z records do not follow S order.")
+                        zi += 1
+                    else
+                        f_require(f_has(p.coverage, "sequence_zone_unavailable") or f_has(p.coverage, "sequence_trigger_unavailable"), "S zone missing without coverage.")
+                f_require(zi == nz, "Bundle contains unrelated zones.")
+            else
+                runtime.error("EDGE ZM: Invalid SELECTED type.")
+            for pv in p.pivots
+                if map.contains(p.zIndex, pv.zoneId)
+                    Zone z = array.get(p.zones, map.get(p.zIndex, pv.zoneId))
+                    f_require(z.kind == "MRZ", "Pivot attached to Near Miss.")
+                else
+                    f_require(f_has(p.coverage, "sequence_zone_unavailable") or f_has(p.coverage, "structural_classification_unavailable"), "Pivot has no exported MRZ.")
+            for ms in p.shifts
+                if not map.contains(p.zIndex, ms.triggerZone)
+                    f_require(f_has(p.coverage, "mss_trigger_zone_not_in_export") or f_has(p.coverage, "sequence_zone_unavailable") or f_has(p.coverage, "sequence_trigger_unavailable"), "MSS trigger missing without coverage.")
+                if not map.contains(p.zIndex, ms.brokenZone)
+                    f_require(f_has(p.coverage, "mss_broken_zone_not_in_export") or f_has(p.coverage, "sequence_zone_unavailable"), "MSS broken zone missing without coverage.")
+    p
+
+// Render plan. A FULL owns all geometry and classifications, even absence.
+// A historical SELECTED bundle can always be inspected independently by
+// clearing FULL. Do not resurrect a possibly retracted selected-only zone.
+f_zoneVisible(Zone z) =>
+    z.kind == "NM" ? showNM : z.state == "active" ? showActive : showHistory
+
+// Display extension only: never mutate exported starts/ends, prices or IDs.
+// A nominal timeframe interval is elapsed time; market closures can mean fewer
+// visible candles than the requested number of intervals.
+int intervalMs = int(nz(timeframe.in_seconds(), 0) * 1000)
+var array<box> closeBoxes = array.new<box>()
+var array<line> closeMidlines = array.new<line>()
+var array<int> closeMinimumRights = array.new<int>()
+// Presentation only. Anchor selected labels near the original trigger zone,
+// not the latest chart bar or a visually extended zone. FULL is unchanged.
+f_drawBrokenPrice(string caption, float price, int endpoint, int triggerLabelX, color col, bool selectedMss) =>
+    int x = selectedMss ? triggerLabelX + brokenPriceOffset * intervalMs : endpoint
+    label.new(x, price, caption, xloc=xloc.bar_time, style=label.style_label_left, color=color.new(col, 100), textcolor=col, size=size.tiny, textalign=text.align_left, text_formatting=text.format_bold)
+    true
+
+f_extensionMode(Zone z) =>
+    z.kind == "NM" ? nmExtension : mrzExtension
+
+f_toClose(Zone z) =>
+    z.state != "active" and f_extensionMode(z) == "Current bar close"
+
+f_minimumWidth(Zone z) =>
+    z.state != "active" and f_extensionMode(z) == "Minimum chart intervals" and intervalMs > 0
+
+f_pointOnly(Zone z) =>
+    z.state != "active" and not f_toClose(z) and not f_minimumWidth(z) and (na(z.ends) or z.ends == z.starts)
+
+// On non-time-based live charts, time_close can be unknown. Use the latest
+// bar's open time as a conservative display anchor until a close is available.
+f_chartClose() =>
+    nz(time_close, time)
+
+f_displayRight(Zone z) =>
+    int originalRight = nz(z.ends, z.starts)
+    int right = originalRight
+    if z.state == "active"
+        right := math.max(time, z.starts + 1)
+    else if f_toClose(z)
+        right := math.max(math.max(originalRight, z.starts + 1), f_chartClose())
+    else if f_minimumWidth(z)
+        int intervals = z.kind == "NM" ? nmIntervals : mrzIntervals
+        right := math.max(originalRight, z.starts + intervals * intervalMs)
+    right
+
+f_caption(Zone z) =>
+    string caption = showRoute ? z.kind + " " + z.route : ""
+    if z.kind == "NM" and showDeviation
+        string d = na(z.deviation) ? "Deviation unavailable" : str.tostring(z.deviation, "#.##") + "%"
+        caption := caption == "" ? d : caption + " · " + d
+    caption
+
+f_pivotVisible(Pivot pv, Payload base) =>
+    bool visible = false
+    if showStructure and map.contains(base.zIndex, pv.zoneId)
+        Zone z = array.get(base.zones, map.get(base.zIndex, pv.zoneId))
+        bool initial = pv.cls == "HIGH" or pv.cls == "LOW"
+        visible := f_zoneVisible(z) and (not initial or showInitial) and (pv.maturity == "confirmed" or showDeveloping)
+    visible
+
+f_markerVisible(Shift ms, bool selectedMss) =>
+    (showMSS or selectedMss) and not na(ms.occurred) and not na(ms.triggerMid)
+
+f_lineVisible(Shift ms, string focused, bool selectedMss) =>
+    bool requested = refMode == "All MSS" or (refMode == "Latest or selected MSS" and ms.id == focused)
+    (showMSS or selectedMss) and requested and not na(ms.brokenAt) and not na(ms.brokenPrice)
+
+f_drawZone(Zone z, bool selected) =>
+    color col = z.kind == "NM" ? nmColor : z.route == "BTD" ? btdColor : strColor
+    int w = 1
+    string borderStyle = z.kind == "NM" ? line.style_dashed : line.style_solid
+    bool active = z.state == "active"
+    if f_pointOnly(z)
+        line.new(z.starts, z.upper, z.starts, z.lower, xloc=xloc.bar_time, color=col, width=w, style=borderStyle)
+    else
+        int right = f_displayRight(z)
+        string ext = active ? extend.right : extend.none
+        box zoneBox = box.new(left=z.starts, top=z.upper, right=right, bottom=z.lower, xloc=xloc.bar_time, extend=ext, bgcolor=color.new(col, z.kind == "NM" ? nmAlpha : selected and highlightSelected ? math.max(0, mrzAlpha - 4) : mrzAlpha), border_color=col, border_width=w, border_style=borderStyle)
+        line midLine = na
+        if showMid
+            midLine := line.new(z.starts, z.mid, right, z.mid, xloc=xloc.bar_time, extend=ext, color=col, width=1, style=line.style_dashed)
+        if f_toClose(z)
+            array.push(closeBoxes, zoneBox)
+            array.push(closeMidlines, midLine)
+            array.push(closeMinimumRights, math.max(nz(z.ends, z.starts), z.starts + 1))
+    string caption = f_caption(z)
+    if caption != ""
+        label.new(z.starts, z.upper, caption, xloc=xloc.bar_time, style=label.style_none, textcolor=col, size=tagSize)
+    true
+
+// The active ray has no stored end. Center labels in a bounded initial
+// display span, not the indefinite extension. No geometry is changed.
+f_labelCenter(Zone z) =>
+    int right = z.state == "active" ? math.max(z.starts, math.min(time, z.starts + labelSpan)) : nz(z.ends, z.starts)
+    z.starts + int((right - z.starts) / 2)
+
+f_thin(Zone z) =>
+    z.upper - z.lower <= labelPad * 3
+
+f_drawPivot(Pivot pv, Zone z) =>
+    color col = pv.cls == "HH" or pv.cls == "HL" ? bullColor : pv.cls == "LH" or pv.cls == "LL" ? bearColor : color.gray
+    string caption = pv.cls + (pv.maturity == "developing" ? "*" : "")
+    string tip = pv.cls + " · " + pv.maturity + " · " + pv.verification
+    bool highSide = pv.cls == "HIGH" or pv.cls == "HH" or pv.cls == "LH"
+    bool outside = f_thin(z)
+    float y = highSide ? z.upper : z.lower
+    string style = highSide ? (outside ? label.style_label_down : label.style_label_up) : (outside ? label.style_label_up : label.style_label_down)
+    label.new(f_labelCenter(z), y, caption, xloc=xloc.bar_time, style=style, color=color.new(col, 100), textcolor=col, size=tagSize, textalign=text.align_center, tooltip=tip)
+
+f_drawMss(Shift ms, string focused, Payload base, bool selectedMss) =>
+    bool bullish = ms.direction == "bullish"
+    color col = bullish ? bullColor : bearColor
+    int x = ms.occurred
+    // Use the original right boundary only for matching visible evidence.
+    // An active/open-ended or unmatched zone retains the original event anchor.
+    if map.contains(base.zIndex, ms.triggerZone)
+        Zone z = array.get(base.zones, map.get(base.zIndex, ms.triggerZone))
+        if f_zoneVisible(z) and z.versionId == ms.triggerVersion and z.mid == ms.triggerMid and z.state != "active" and not na(z.ends)
+            x := z.ends
+    if f_markerVisible(ms, selectedMss)
+        string caption = bullish ? "Bullish MSS" : "Bearish MSS"
+        label.new(x, ms.triggerMid, caption, xloc=xloc.bar_time, style=label.style_label_left, color=color.new(col, 100), textcolor=col, size=size.tiny, textalign=text.align_left, text_formatting=text.format_bold, tooltip=caption + "\nUTC-4: " + str.format_time(ms.occurred, "dd MMM yyyy HH:mm:ss", "UTC-4") + "\nTrigger midpoint: " + str.tostring(ms.triggerMid, "#.##########"))
+    if f_lineVisible(ms, focused, selectedMss)
+        // The second point is only a drawing anchor; the line has no lifecycle end.
+        int right = math.max(time, ms.brokenAt + 1)
+        line.new(ms.brokenAt, ms.brokenPrice, right, ms.brokenPrice, xloc=xloc.bar_time, extend=extend.right, color=col, width=1, style=line.style_dashed)
+        if showBrokenPrice
+            f_drawBrokenPrice("Broken " + ms.brokenClass + " · " + str.tostring(ms.brokenPrice, "#.##########"), ms.brokenPrice, math.max(ms.occurred, ms.brokenAt + 1), x, col, selectedMss)
+    true
+
+// Resolve only adjacent canonical S identities; never bridge missing or
+// hidden states. With FULL present, suppress segments whose geometry/version
+// disagrees with the original selected evidence rather than mixing paths.
+f_pathZoneMatches(Zone current, Zone historical) =>
+    current.kind == "MRZ" and historical.kind == "MRZ" and current.versionId == historical.versionId and current.starts == historical.starts and current.mid == historical.mid
+
+f_pathEligible(Payload base, Payload sel, string a, string b) =>
+    bool eligible = false
+    if map.contains(base.zIndex, a) and map.contains(base.zIndex, b) and map.contains(sel.zIndex, a) and map.contains(sel.zIndex, b)
+        Zone za = array.get(base.zones, map.get(base.zIndex, a))
+        Zone zb = array.get(base.zones, map.get(base.zIndex, b))
+        Zone sa = array.get(sel.zones, map.get(sel.zIndex, a))
+        Zone sb = array.get(sel.zones, map.get(sel.zIndex, b))
+        eligible := f_zoneVisible(za) and f_zoneVisible(zb) and f_pathZoneMatches(za, sa) and f_pathZoneMatches(zb, sb)
+    eligible
+
+f_addWarning(string existing, string message) =>
+    existing == "" ? message : existing + "\n" + message
+
+f_coverageWarning(string codes) =>
+    f_hasPrefix(codes, "undrawable=") or f_hasPrefix(codes, "mss_evidence_unavailable=") or f_has(codes, "cel_coverage_limited") or f_has(codes, "cel_unavailable") or f_has(codes, "structural_classification_unavailable") or f_has(codes, "sequence_origin_unresolved") or f_has(codes, "sequence_zone_unavailable") or f_has(codes, "sequence_trigger_unavailable") or f_has(codes, "mss_broken_reference_unavailable") or f_has(codes, "mss_midpoint_unavailable") or f_has(codes, "mrz_zone_projection_incomplete") or f_has(codes, "near_miss_unavailable_or_unreliable") or f_has(codes, "mixed_mrz_lifecycle") or f_has(codes, "nm_identity_unavailable") or f_has(codes, "nm_occurrence_unavailable") or f_has(codes, "nm_source_unconfirmed") or f_has(codes, "nm_prices_unavailable") or f_has(codes, "legacy_reconstructed")
+
+// Exact E alias is the only bridge from legacy M identity to unified U.
+// Never deduplicate unrelated breaks by rounded price or visual proximity.
+f_legacyAlias(Payload p, string proofId) =>
+    string uid = "~"
+    if p.schema >= 3
+        for link in p.links
+            if link.proofId == proofId
+                uid := link.id
+                break
+    uid
+
+f_crossProofConflict(Payload v3, Payload legacy) =>
+    bool conflict = false
+    if v3.schema >= 3 and legacy.schema == 2
+        for link in v3.links
+            if map.contains(legacy.mIndex, link.proofId)
+                Shift a = f_proof(v3, link.proofId)
+                Shift b = f_proof(legacy, link.proofId)
+                if a.raw != b.raw
+                    conflict := true
+    conflict
+
+f_sameUnified(Payload a, Payload b, string uid) =>
+    UnifiedMss ua = array.get(a.unified, map.get(a.uIndex, uid))
+    UnifiedMss ub = array.get(b.unified, map.get(b.uIndex, uid))
+    CanonicalSequence qa = f_qSequence(a, uid)
+    CanonicalSequence qb = f_qSequence(b, uid)
+    bool equal = ua.raw == ub.raw and array.size(qa.states) == array.size(qb.states)
+    if equal
+        for i = 0 to array.size(qa.states) - 1
+            string ca = array.get(qa.states, i)
+            string cb = array.get(qb.states, i)
+            if ca != cb
+                equal := false
+                break
+            CanonicalState stateA = f_cState(a, ca)
+            CanonicalState stateB = f_cState(b, cb)
+            if stateA.raw != stateB.raw
+                equal := false
+                break
+    if equal and ua.basis == "sealed_proof"
+        ProofLink ea = f_eLink(a, uid)
+        ProofLink eb = f_eLink(b, uid)
+        Shift ma = f_proof(a, ea.proofId)
+        Shift mb = f_proof(b, eb.proofId)
+        equal := ea.raw == eb.raw and ma.raw == mb.raw
+    equal
+
+f_isLegacySelected(Payload sel, Shift ms, bool conflict) =>
+    sel.present and sel.schema == 2 and sel.selection == "MSS" and not conflict and sel.focus == ms.id
+
+f_hideLegacy(Payload full, Payload sel, Shift ms, bool conflict) =>
+    bool selectedMss = f_isLegacySelected(sel, ms, conflict)
+    // V3 wins in mixed mode, except an explicitly selected legacy MSS
+    // (whose original S-path and rendering contract remain supported).
+    not selectedMss and (f_legacyAlias(full, ms.id) != "~" or (not conflict and f_legacyAlias(sel, ms.id) != "~"))
+
+f_unifiedProjectionGap(UnifiedDrawing d, Payload base) =>
+    bool gapFound = false
+    CanonicalSequence q = f_qSequence(d.source, d.item.id)
+    for cid in q.states
+        CanonicalState c = f_cState(d.source, cid)
+        bool match = false
+        string zid = c.logicalId != "~" ? "m:" + c.logicalId : "n:" + c.id
+        if map.contains(base.zIndex, zid)
+            Zone zone = array.get(base.zones, map.get(base.zIndex, zid))
+            // Compare actual geometry/anchor; a native-current Z may have no
+            // CEL version. A conflicting non-null version is a projection gap.
+            array<string> za = str.split(zone.raw, "|")
+            int offset = base.schema == 1 ? 0 : 1
+            match := zone.kind == "MRZ" and f_micros(array.get(za, offset + 4), "Z start") == c.micros and f_decimalCmp(array.get(za, offset + 7), c.midText) == 0 and f_decimalCmp(array.get(za, offset + 8), c.lowerText) == 0 and f_decimalCmp(array.get(za, offset + 6), c.upperText) == 0 and (zone.versionId == "~" or c.versionId == "~" or zone.versionId == c.versionId)
+        if not match
+            gapFound := true
+            break
+    gapFound
+
+f_unifiedBudget(UnifiedDrawing d) =>
+    CanonicalSequence q = f_qSequence(d.source, d.item.id)
+    // Trigger + reference. The selected Q path adds earlier edges only.
+    int lines = 2 + (d.focused and showPath ? array.size(q.states) - 2 : 0)
+    int labels = 1 + (showBrokenPrice ? 1 : 0)
+    if d.source.schema == 4 and map.contains(d.source.lifecycle, d.item.id)
+        MssLifecycle lifecycle = map.get(d.source.lifecycle, d.item.id)
+        labels += lifecycle.status == "INVALIDATED" ? 1 : 0
+    [lines, labels]
+
+// Display-only anchor. FULL remains authoritative for the visible zones.
+// Never follow a visual extension or borrow the endpoint of corrected geometry.
+f_unifiedLabelX(CanonicalState c, Payload base) =>
+    int x = c.occurred
+    string zid = c.logicalId != "~" ? "m:" + c.logicalId : "n:" + c.id
+    if map.contains(base.zIndex, zid)
+        Zone z = array.get(base.zones, map.get(base.zIndex, zid))
+        if z.kind == "MRZ" and f_zoneVisible(z) and z.state != "active" and not na(z.ends)
+            array<string> za = str.split(z.raw, "|")
+            int offset = base.schema == 1 ? 0 : 1
+            bool exact = f_micros(array.get(za, offset + 4), "Z start") == c.micros and f_decimalCmp(array.get(za, offset + 7), c.midText) == 0 and f_decimalCmp(array.get(za, offset + 8), c.lowerText) == 0 and f_decimalCmp(array.get(za, offset + 6), c.upperText) == 0 and (z.versionId == "~" or c.versionId == "~" or z.versionId == c.versionId)
+            if exact
+                x := z.ends
+    x
+
+f_drawUnified(UnifiedDrawing d, Payload base) =>
+    Payload p = d.source
+    UnifiedMss u = d.item
+    CanonicalState t = f_cState(p, u.trigger)
+    CanonicalState prev = f_cState(p, u.predecessor)
+    CanonicalState broken = f_cState(p, u.broken)
+    bool bullish = u.direction == "bullish"
+    color col = bullish ? bullColor : bearColor
+    string caption = bullish ? "Bullish MSS" : "Bearish MSS"
+    bool lifecycleAvailable = p.schema == 4 and map.contains(p.lifecycle, u.id)
+    MssLifecycle lifecycle = lifecycleAvailable ? map.get(p.lifecycle, u.id) : MssLifecycle.new("UNRESOLVED", "~", na, na)
+    if lifecycleAvailable
+        caption += lifecycle.status == "INVALIDATED" ? " · Invalidated" : lifecycle.status == "UNRESOLVED" ? " · Unresolved" : ""
+        col := lifecycle.status == "INTACT" ? col : color.new(col, 55)
+    // Draw ONLY adjacent Q edges before the explicit trigger. The solid
+    // predecessor-to-trigger edge is drawn exactly once below.
+    if d.focused and showPath
+        CanonicalSequence q = f_qSequence(p, u.id)
+        int n = array.size(q.states)
+        if n > 2
+            for i = 1 to n - 2
+                CanonicalState a = f_cState(p, array.get(q.states, i - 1))
+                CanonicalState b = f_cState(p, array.get(q.states, i))
+                line.new(a.occurred, a.mid, b.occurred, b.mid, xloc=xloc.bar_time, color=bullColor, width=1, style=line.style_dashed)
+    line.new(prev.occurred, prev.mid, t.occurred, t.mid, xloc=xloc.bar_time, color=col, width=2, style=line.style_solid)
+    int right = lifecycleAvailable and lifecycle.status == "INVALIDATED" ? lifecycle.invalidatedAt : d.focused ? math.max(time, broken.occurred + 1) : math.max(t.occurred, broken.occurred + 1)
+    bool extendReference = lifecycleAvailable ? lifecycle.status == "INTACT" : d.focused
+    line.new(broken.occurred, broken.mid, right, broken.mid, xloc=xloc.bar_time, extend=extendReference ? extend.right : extend.none, color=col, width=1, style=line.style_dashed)
+    if lifecycleAvailable and lifecycle.status == "INVALIDATED"
+        label.new(lifecycle.invalidatedAt, lifecycle.invalidatingPrice, "MSS Invalidated", xloc=xloc.bar_time, style=label.style_diamond, color=#e6aa40, textcolor=#101820, size=size.tiny, tooltip=lifecycle.invalidationId)
+    // Text only, right of the original zone end at the exact trigger midpoint.
+    // All canonical drawing lines and tooltip evidence retain their original anchors.
+    int triggerLabelX = f_unifiedLabelX(t, base)
+    label.new(triggerLabelX, t.mid, caption, xloc=xloc.bar_time, style=label.style_label_left, color=color.new(col, 100), textcolor=col, size=size.tiny, textalign=text.align_left, text_formatting=text.format_bold, tooltip=caption + "\nUTC-4: " + u.occurredText + "\nTrigger midpoint: " + t.midText + "\nBroken " + u.brokenClass + ": " + broken.midText)
+    if showBrokenPrice
+        f_drawBrokenPrice("Broken " + u.brokenClass + " · " + broken.midText, broken.mid, right, triggerLabelX, col, d.focused)
+    true
+
+var table notice = table.new(position.bottom_right, 1, 1)
+
+// Validate both envelopes and the entire drawing plan before creating objects.
+// Pine restarts on input changes; it cannot persist a prior valid drawing set
+// across restarts. Invalid input fails closed. Restore prior text to recover.
+if barstate.islastconfirmedhistory or (barstate.isfirst and barstate.islast)
+    Payload full = f_parse(enableFull ? fullText : "", "FULL")
+    Payload sel = f_parse(enableSelected ? selectedText : "", "SELECTED")
+    if full.present and sel.present
+        f_require(full.symbol == sel.symbol, "FULL and SELECTED have different EDGE symbols.")
+        f_require(full.instrument == "~" or sel.instrument == "~" or full.instrument == sel.instrument, "FULL and SELECTED have different instrument IDs.")
+        f_require(full.qualifiedTicker == "~" or sel.qualifiedTicker == "~" or str.upper(full.qualifiedTicker) == str.upper(sel.qualifiedTicker), "FULL and SELECTED have different qualified tickers.")
+    Payload base = full.present ? full : sel
+    array<Shift> shifts = array.new<Shift>()
+    map<string, int> mIndex = map.new<string, int>()
+    if base.schema < 3
+        for ms in base.shifts
+            map.put(mIndex, ms.id, array.size(shifts))
+            array.push(shifts, ms)
+    bool proofConflict = false
+    int omittedZones = 0
+    bool mixed = false
+    if full.present and sel.present
+        mixed := sel.evidenceScope != "current"
+        for z in sel.zones
+            if not map.contains(full.zIndex, z.id)
+                omittedZones += 1
+                mixed := true
+            else
+                Zone latestZ = array.get(full.zones, map.get(full.zIndex, z.id))
+                if latestZ.starts != z.starts or latestZ.upper != z.upper or latestZ.lower != z.lower or latestZ.mid != z.mid or latestZ.state != z.state or na(latestZ.ends) != na(z.ends) or (not na(latestZ.ends) and not na(z.ends) and latestZ.ends != z.ends) or latestZ.versionId != z.versionId
+                    mixed := true
+        for pv in sel.pivots
+            if not map.contains(full.pIndex, pv.id)
+                mixed := true
+            else
+                Pivot latestP = array.get(full.pivots, map.get(full.pIndex, pv.id))
+                if latestP.cls != pv.cls or latestP.maturity != pv.maturity or latestP.anchorVersion != pv.anchorVersion
+                    mixed := true
+        // Check immutable aliases and unified proof before merging.
+        proofConflict := f_crossProofConflict(full, sel) or f_crossProofConflict(sel, full)
+        if full.schema >= 3 and sel.schema >= 3
+            for link in sel.links
+                string existing = f_legacyAlias(full, link.proofId)
+                if existing != "~" and existing != link.id
+                    proofConflict := true
+            for u in sel.unified
+                if map.contains(full.uIndex, u.id) and not f_sameUnified(full, sel, u.id)
+                    proofConflict := true
+        if sel.schema < 3
+            for ms in sel.shifts
+                if map.contains(mIndex, ms.id)
+                    Shift latestM = array.get(shifts, map.get(mIndex, ms.id))
+                    if latestM.raw != ms.raw
+                        proofConflict := true
+            if not proofConflict
+                for ms in sel.shifts
+                    if not map.contains(mIndex, ms.id)
+                        map.put(mIndex, ms.id, array.size(shifts))
+                        array.push(shifts, ms)
+                        mixed := true
+    // Build one render plan shared by resource preflight and drawing.
+    // U is the sole drawable event record in V3; M remains proof material.
+    array<UnifiedDrawing> unifiedPlan = array.new<UnifiedDrawing>()
+    if full.present and full.schema >= 3 and showMSS
+        for u in full.unified
+            bool selectedMatch = not proofConflict and sel.present and sel.selection == "MSS" and (sel.schema >= 3 ? sel.focus == u.id : f_legacyAlias(full, sel.focus) == u.id)
+            if not selectedMatch
+                array.push(unifiedPlan, UnifiedDrawing.new(full, u, false))
+    if sel.present and sel.schema >= 3 and not proofConflict
+        for u in sel.unified
+            array.push(unifiedPlan, UnifiedDrawing.new(sel, u, true))
+    array<Shift> legacyPlan = array.new<Shift>()
+    for ms in shifts
+        if not f_hideLegacy(full, sel, ms, proofConflict)
+            array.push(legacyPlan, ms)
+    string focusM = base.latestMss
+    if sel.present and sel.selection == "MSS" and not proofConflict
+        focusM := sel.focus
+    // Count every drawing class independently using the same display plan
+    // as f_drawZone. Extended unknown/zero-duration ranges consume boxes.
+    int boxesNeeded = 0
+    int linesNeeded = 0
+    int labelsNeeded = 0
+    int unknownEnds = 0
+    for z in base.zones
+        if f_zoneVisible(z)
+            bool pointOnly = f_pointOnly(z)
+            boxesNeeded += pointOnly ? 0 : 1
+            linesNeeded += pointOnly or showMid ? 1 : 0
+            labelsNeeded += f_caption(z) != "" ? 1 : 0
+            unknownEnds += z.state != "active" and na(z.ends) ? 1 : 0
+    for pv in base.pivots
+        labelsNeeded += f_pivotVisible(pv, base) ? 1 : 0
+    for ms in legacyPlan
+        bool selectedMss = f_isLegacySelected(sel, ms, proofConflict)
+        bool drawRef = f_lineVisible(ms, focusM, selectedMss)
+        linesNeeded += drawRef ? 1 : 0
+        labelsNeeded += (f_markerVisible(ms, selectedMss) ? 1 : 0) + (drawRef and showBrokenPrice ? 1 : 0)
+    bool unifiedProjectionGap = false
+    for d in unifiedPlan
+        unifiedProjectionGap := f_unifiedProjectionGap(d, base) or unifiedProjectionGap
+        [mssLines, mssLabels] = f_unifiedBudget(d)
+        linesNeeded += mssLines
+        labelsNeeded += mssLabels
+    bool pathEnabled = showPath and sel.present and sel.schema == 2 and sel.selection == "MSS" and not proofConflict and array.size(sel.sequence) > 1
+    bool pathIncomplete = false
+    if pathEnabled
+        for i = 1 to array.size(sel.sequence) - 1
+            string a = array.get(sel.sequence, i - 1)
+            string b = array.get(sel.sequence, i)
+            if f_pathEligible(base, sel, a, b)
+                linesNeeded += 1
+            else
+                pathIncomplete := true
+    f_require(boxesNeeded <= 500 and linesNeeded <= 500 and labelsNeeded <= 500, "Drawing capacity exceeded. Boxes " + str.tostring(boxesNeeded) + ", lines " + str.tostring(linesNeeded) + ", labels " + str.tostring(labelsNeeded) + " (500 each). No records silently truncated.")
+    for z in base.zones
+        if f_zoneVisible(z)
+            bool selected = sel.present and not proofConflict and map.contains(sel.zIndex, z.id)
+            f_drawZone(z, selected)
+    // Draw the selected MSS path from each zone's real start and midpoint.
+    if pathEnabled
+        Shift focusShift = array.get(sel.shifts, 0)
+        for i = 1 to array.size(sel.sequence) - 1
+            string a = array.get(sel.sequence, i - 1)
+            string b = array.get(sel.sequence, i)
+            if f_pathEligible(base, sel, a, b)
+                Zone za = array.get(base.zones, map.get(base.zIndex, a))
+                Zone zb = array.get(base.zones, map.get(base.zIndex, b))
+                bool trigger = b == focusShift.triggerZone and zb.versionId == focusShift.triggerVersion and zb.mid == focusShift.triggerMid
+                color segmentColor = trigger and focusShift.direction == "bearish" ? bearColor : bullColor
+                line.new(za.starts, za.mid, zb.starts, zb.mid, xloc=xloc.bar_time, color=segmentColor, width=trigger ? 2 : 1, style=trigger ? line.style_solid : line.style_dashed)
+    for pv in base.pivots
+        if f_pivotVisible(pv, base)
+            Zone z = array.get(base.zones, map.get(base.zIndex, pv.zoneId))
+            f_drawPivot(pv, z)
+    for ms in legacyPlan
+        f_drawMss(ms, focusM, base, f_isLegacySelected(sel, ms, proofConflict))
+    for d in unifiedPlan
+        f_drawUnified(d, base)
+    string warning = ""
+    if full.alternate or sel.alternate
+        warning := f_addWarning(warning, "EDGE ZM · Alternate equity feed")
+    if full.manual or sel.manual
+        warning := f_addWarning(warning, "Manual instrument match · verify identity")
+    if proofConflict
+        warning := f_addWarning(warning, "MSS proof conflict · FULL retained; SELECTED ignored")
+    else if mixed
+        warning := f_addWarning(warning, "Mixed latest/historical evidence · not replay fidelity")
+    else if sel.present and not full.present and sel.evidenceScope != "current"
+        warning := f_addWarning(warning, "Historical selected snapshot")
+    if unifiedProjectionGap
+        warning := f_addWarning(warning, "MSS path uses exported canonical anchors · zone projection differs or is incomplete")
+    if pathIncomplete
+        warning := f_addWarning(warning, "Selected path incomplete · hidden, missing or changed zones; disable FULL to inspect original evidence")
+    if omittedZones > 0
+        warning := f_addWarning(warning, str.tostring(omittedZones) + " selected zone(s) absent from FULL · clear FULL to inspect")
+    if f_coverageWarning(full.coverage) or f_coverageWarning(sel.coverage)
+        warning := f_addWarning(warning, "Evidence coverage limited · inspect EDGE export")
+    if unknownEnds > 0
+        warning := f_addWarning(warning, str.tostring(unknownEnds) + " zone(s) have unknown end time")
+    if intervalMs <= 0 and ((showNM and nmExtension == "Minimum chart intervals") or (showHistory and mrzExtension == "Minimum chart intervals"))
+        warning := f_addWarning(warning, "Chart interval unavailable · original duration retained")
+    if f_has(sel.coverage, "near_miss_outside_replay")
+        warning := f_addWarning(warning, "Near Miss outside sealed replay")
+    if warning != ""
+        table.cell(notice, 0, 0, warning, text_color=#92400E, bgcolor=#FEF3C7, text_size=size.tiny)
+
+// Drawings are created once on the last confirmed historical bar (as in V1.2).
+// On every last-bar execution, including realtime updates, move the right
+// edge of the existing close-mode objects. No new boxes or lines are created.
+// Structural labels, MSS pins and recorded zone lifecycles remain anchored.
+if barstate.islast and array.size(closeBoxes) > 0
+    int latestClose = f_chartClose()
+    for i = 0 to array.size(closeBoxes) - 1
+        int right = math.max(array.get(closeMinimumRights, i), latestClose)
+        box.set_right(array.get(closeBoxes, i), right)
+        line midLine = array.get(closeMidlines, i)
+        if not na(midLine)
+            line.set_x2(midLine, right)

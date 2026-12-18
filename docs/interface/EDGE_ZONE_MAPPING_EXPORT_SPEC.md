@@ -159,3 +159,22 @@ Use U direction and occurrence for the MSS label. Resolve the trigger and immedi
 The v3 clipboard path refuses a payload over 40,960 characters and offers exact SELECTED or v2 alternatives. It preserves all eligible evidence within the limit. Preserve v2 input compatibility during rollout. v3 requires the Stage 6B mapper. Existing visual options and independent FULL and SELECTED settings remain requirements for Stage 6B. Drawing limits and coordinate behavior require consumer-side tests. [Pine strings](https://www.tradingview.com/pine-script-docs/concepts/strings/) · [Pine drawing limits](https://www.tradingview.com/pine-script-docs/writing/limitations/)
 
 See the [Stage 6A handoff and fixture index](../architecture/UNIFIED_MSS_STAGE_6A_EXPORT_INTEGRATION.md#stage-6b-handoff).
+
+## Version 4 — Independent MSS lifecycle
+
+EDGEZM v4 retains the v3 Z/P/M/C/U/Q/E definitions and immutable proof bytes. The header adds two fields after the v3 22 positions: lifecycle record count and selected invalidation identity (null unless SELECTED focuses an invalidation). FULL may identify an exact sealed checkpoint. SELECTED retains its original MSS focus in the existing header and identifies the invalidation in the new field.
+
+One L record follows the U/Q/E/M inventory for each included U.
+
+| Field | Meaning |
+| --- | --- |
+| 1–3 | `L`, original `mss:<stable-id>`, `INTACT` / `INVALIDATED` / `UNRESOLVED` |
+| 4 | Lifecycle duration in whole seconds, or null if unavailable |
+| 5–8 | Stable `mss-invalidation:<id>`, native invalidating migration key, canonical evidence ID, exact migration version ID |
+| 9–12 | Invalidation occurrence timestamp, exact invalidating midpoint, publication number, publication timestamp |
+
+Fields 5–12 are null for intact and unresolved breaks. A valid invalidation follows the original break and crosses strictly beyond its original reference in the opposing direction. Its occurrence and publication must be within the export boundary. The consumer draws the existing U path, terminates an invalidated reference at that migration, marks the invalidation amber and mutes the original break. Intact references may extend right. Unresolved evidence is visibly limited. No candle-derived validity is permitted. v1–v3 retain their original parser and proof contracts.
+
+[Full XAUUSD](examples/edgezm-v4/full-XAUUSD.txt) · [Selected XAUUSD invalidation](examples/edgezm-v4/selected-XAUUSD-invalidation.txt) · [Before invalidation at checkpoint 2200](examples/edgezm-v4/checkpoint-2200-XAUUSD.txt) · [After invalidation at checkpoint 2354](examples/edgezm-v4/checkpoint-2354-XAUUSD.txt) · [Rejected equality payload](examples/edgezm-v4/malformed-equality.txt)
+
+The supplied V1.4.5 Pine source is preserved outside this worktree. The isolated candidate is `pine/EDGE ZONE MAPPER.pine` V1.5.0. TradingView compile and actual rendering acceptance are required for final mapper readiness.

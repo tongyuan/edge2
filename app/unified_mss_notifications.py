@@ -98,6 +98,56 @@ def record_at_publication(ledger, cursor, checkpoint, capture_id):
                  trigger["symbol"], ipda, trigger["recorded_at"], pivot["midpoint"]),
             )
 
+        record_invalidations(cursor, checkpoint, trigger, evaluation)
+
+
+def invalidations_enabled(cursor):
+    cursor.execute("SELECT to_regclass('public.mss_invalidation_notification_cutover') IS NOT NULL AS enabled")
+    row = cursor.fetchone()
+    return row["enabled"] if isinstance(row, dict) else row[0]
+
+
+def record_invalidations(cursor, checkpoint, trigger, evaluation):
+    if not invalidations_enabled(cursor) or evaluation["coverage"]["status"] != "available":
+        return
+    for event in evaluation["invalidation_events"]:
+        current = event["trigger"]
+        original = event["original_trigger"]
+        pivot = event["broken_pivot"]
+        if (current["version_id"] != trigger["version_id"]
+                or not original["version_id"] or not pivot["version_id"]
+                or not original["publication_no"] or original["publication_no"] >= checkpoint.publication_no):
+            continue
+        # Capture-time authorization is independent of the original break's
+        # eligibility. An old MSS can be invalidated by a genuinely new migration.
+        cursor.execute("""
+            WITH eligible AS (
+              INSERT INTO mss_invalidation_notification_eligibility
+                (invalidation_id, original_mss_id, instrument_id, direction, occurred_at,
+                 trigger_event_id, migration_version_id, original_trigger_version_id,
+                 broken_pivot_version_id, epoch_id, publication_no, event_proof)
+              SELECT %s,%s,%s,%s,%s,o.event_id,%s,%s,%s,%s,%s,%s
+              FROM observations o CROSS JOIN mss_invalidation_notification_cutover release
+              WHERE o.event_id=%s AND release.singleton
+                AND o.observed_at >= release.enabled_at AND o.received_at >= release.enabled_at
+              ON CONFLICT DO NOTHING RETURNING *
+            )
+            INSERT INTO web_push_notifications
+              (source_event_key, source_trigger_event_id, event_type, symbol, activated_at, occurred_at,
+               created_at, mss_invalidation_id, mss_instrument_id, mss_epoch_id, mss_publication_no,
+               mss_opportunity, mss_broken_pivot_price, mss_invalidation_context)
+            SELECT 'mss-invalidation:'||invalidation_id, trigger_event_id, 'MSS_INVALIDATED', %s,
+                   occurred_at, occurred_at, %s,invalidation_id,instrument_id,epoch_id,publication_no,
+                   direction,%s,%s FROM eligible
+            """, (
+                event["event_id"], event["mss_id"], event["canonical_instrument_id"], event["direction"],
+                event["occurred_at"], current["version_id"], original["version_id"], pivot["version_id"],
+                checkpoint.epoch_id, checkpoint.publication_no, Json(event), trigger["event_id"],
+                trigger["symbol"], trigger["recorded_at"], pivot["midpoint"],
+                Json({"original_mss_id": event["mss_id"], "original_occurred_at": event["original_occurred_at"],
+                      "migration_sequence": current["sequence"], "migration_midpoint": current["midpoint"]}),
+            ))
+
 
 def notification_event(ledger, symbol, mss_id, checkpoint_token):
     """Read a unified alert only at its exact original checkpoint."""
@@ -122,6 +172,13 @@ def notification_event(ledger, symbol, mss_id, checkpoint_token):
             (str(mss_id), normalize_symbol(symbol), checkpoint.epoch_id, checkpoint.publication_no),
         )
         row = cursor.fetchone()
+        if not row and invalidations_enabled(cursor):
+            cursor.execute("""SELECT e.event_proof,p.recorded_at
+                FROM mss_invalidation_notification_eligibility e JOIN cel_instrument i USING(instrument_id)
+                JOIN cel_publication p USING(epoch_id,publication_no)
+                WHERE e.invalidation_id=%s AND i.symbol=%s AND e.epoch_id=%s AND e.publication_no=%s""",
+                (str(mss_id), normalize_symbol(symbol), checkpoint.epoch_id, checkpoint.publication_no))
+            row = cursor.fetchone()
         if row:
             return {"event": row["event_proof"], "source_checkpoint": checkpoint.token,
                     "notification_recorded_at": row["recorded_at"].isoformat(), "supports": []}

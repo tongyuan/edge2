@@ -60,12 +60,14 @@
           if (instrument) params.set("instrument_id", instrument);
           return `/mrz/symbols?${params}`;
         }
-        if (requireMss || event?.startsWith("mss:") || ["BULLISH_MSS", "BEARISH_MSS"].includes(kind)) {
+        if (requireMss || event?.startsWith("mss:") || event?.startsWith("mss-invalidation:") || ["BULLISH_MSS", "BEARISH_MSS", "BULLISH_MSS_INVALIDATED", "BEARISH_MSS_INVALIDATED"].includes(kind)) {
           const checkpoint = parsed.searchParams.get("checkpoint") || "";
           const instrument = parsed.searchParams.get("instrument_id") || "";
           const [epoch, publication, extra] = checkpoint.split(":");
-          if (!event?.startsWith("mss:") || !UUID_PATTERN.test(event.slice(4))
-            || !["BULLISH_MSS", "BEARISH_MSS"].includes(kind)
+          const invalidation = kind === "BULLISH_MSS_INVALIDATED" || kind === "BEARISH_MSS_INVALIDATED";
+          const prefix = invalidation ? "mss-invalidation:" : "mss:";
+          if (!event?.startsWith(prefix) || !UUID_PATTERN.test(event.slice(prefix.length))
+            || !["BULLISH_MSS", "BEARISH_MSS", "BULLISH_MSS_INVALIDATED", "BEARISH_MSS_INVALIDATED"].includes(kind)
             || !UUID_PATTERN.test(epoch) || !/^[1-9][0-9]*$/.test(publication || "")
             || extra !== undefined || !UUID_PATTERN.test(instrument)) return "/";
           const params = new URLSearchParams({
@@ -100,11 +102,11 @@
   }
 
   function inboxDestination(item, docked) {
-    const fallback = safeNotificationPath(item.destination, undefined, item.event_type === "MSS", item.event_type === "STDEV");
+    const fallback = safeNotificationPath(item.destination, undefined, ["MSS","MSS_INVALIDATED"].includes(item.event_type), item.event_type === "STDEV");
     const ui = globalObject.edgeInterface;
     if (!ui || !SYMBOL_PATTERN.test(item.symbol || "")) return fallback;
     let origin = !docked && ui.currentPath();
-    if (docked && ["MSS", "STDEV"].includes(item.event_type)) {
+    if (docked && ["MSS", "MSS_INVALIDATED", "STDEV"].includes(item.event_type)) {
       try {
         origin = ui.relativePath(globalObject.opener?.location.href);
       } catch { /* A dock without a same-origin opener returns to Group Radar. */ }
@@ -159,7 +161,7 @@
     vapidPublicKey,
   }) {
     const registration = await navigatorObject.serviceWorker.register(
-      "/service-worker.js?v=stdev-notifications-20261203",
+      "/service-worker.js?v=independent-mss-1",
       { scope: "/" },
     );
     const permission = notificationObject.permission === "granted"

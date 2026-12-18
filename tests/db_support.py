@@ -23,6 +23,8 @@ def migrate_and_clean(database_url: str) -> None:
 def clean(database_url: str) -> None:
     with transaction(database_url) as connection:
         with connection.cursor() as cursor:
+            # Disposable fixture cleanup only. Runtime assertions execute with all guards.
+            cursor.execute("SET LOCAL session_replication_role = replica")
             cursor.execute(
                 """
                 TRUNCATE TABLE
@@ -48,6 +50,7 @@ def clean(database_url: str) -> None:
                 RESTART IDENTITY CASCADE
                 """
             )
+            cursor.execute("SET LOCAL session_replication_role = origin")
             cursor.execute(
                 """
                 UPDATE ingestion_metrics

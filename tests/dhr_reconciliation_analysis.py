@@ -32,7 +32,7 @@ from app.stdev_evidence import METHODOLOGY, validate_evidence
 from app.stdev_tracker import resolve_timeframes
 from app.structure_breadth import StructureBreadth
 from app.structural_intelligence import classify_structural_history
-from app.unified_mss import UnifiedMssEvidence, aggregate_groups, project_instrument
+from app.unified_mss import UnifiedMssEvidence, aggregate_mss_groups, project_instrument
 from scripts.recover_observation_batch import assert_isolated, inventory, plan_batch
 from scripts.recovery_manifest import Batch, IDENTITY, read_json, source_entries
 
@@ -259,7 +259,7 @@ def analyze(settings, directory):
         items = [per_symbol(cursor, ledger, checkpoint, packet, states[packet.base.symbol], current["test_clock"], settings)
                  for packet in batch.packets]
         plan = plan_batch(cursor, batch, settings)
-        aggregates = {window: aggregate_groups(groups, states, window, as_of) for window in ("24H", "5D", "20D")}
+        aggregates = {window: aggregate_mss_groups(groups, states, window, as_of) for window in ("24H", "5D", "20D")}
         breadth = StructureBreadth(ledger, checkpoint, live=False).read(as_of, cursor=cursor)
         assert inventory(cursor) == starting_fingerprints
         return {"mode": "isolated-read-only-diagnostic", "restore_database": identity["database"],

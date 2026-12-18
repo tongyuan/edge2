@@ -376,17 +376,18 @@
       ({ "%": "%25", "|": "%7C", "~": "%7E", "\r": "%0D", "\n": "%0A" })[char]);
   }
 
+  function untoken(value) {
+      if (value === "~") return null;
+      if (/[\r~]/.test(value) || /%(?!25|7C|7E|0D|0A)/.test(value)) (() => { throw new Error("Invalid EDGEZM evidence: malformed escape. Nothing was copied."); })();
+      return value.replace(/%(25|7C|7E|0D|0A)/g, (_, code) =>
+        ({ "25": "%", "7C": "|", "7E": "~", "0D": "\r", "0A": "\n" })[code]);
+  }
+
   function validateUnified(text, symbol) {
     if (text.length > pineTextLimit) {
       throw new Error("The complete mapping exceeds 40,960 characters. Select an individual MSS and use Copy Selected. Nothing was copied.");
     }
     const invalid = (reason) => { throw new Error(`Invalid EDGEZM evidence: ${reason}. Nothing was copied.`); };
-    const untoken = (value) => {
-      if (value === "~") return null;
-      if (/[\r~]/.test(value) || /%(?!25|7C|7E|0D|0A)/.test(value)) invalid("malformed escape");
-      return value.replace(/%(25|7C|7E|0D|0A)/g, (_, code) =>
-        ({ "25": "%", "7C": "|", "7E": "~", "0D": "\r", "0A": "\n" })[code]);
-    };
     const fixedTime = (value) => Boolean(value && value.endsWith("-04:00") && timestamp(value) === value);
     const number = (value) => typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value);
     const count = (value) => typeof value === "string" && /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
@@ -473,6 +474,63 @@
     return { header, records };
   }
 
+  function lifecycleLine(event) {
+    if (!event.validity) return null;
+    const inv = event.invalidation;
+    return ["L", `mss:${event.mss_id}`, event.validity,
+      event.lifecycle_duration_seconds == null ? null : Math.floor(event.lifecycle_duration_seconds),
+      inv ? `mss-invalidation:${inv.event_id}` : null,
+      inv?.trigger?.native_key, inv?.trigger?.evidence_id, inv?.trigger?.version_id,
+      inv ? timestamp(inv.occurred_at) : null, inv ? decimal(inv.trigger.midpoint) : null,
+      inv?.trigger?.publication_no, inv?.provenance?.publication_recorded_at
+        ? timestamp(inv.provenance.publication_recorded_at) : null];
+  }
+
+  function validateLifecycle(text, symbol) {
+    if (text.length > pineTextLimit) throw new Error("The complete mapping exceeds 40,960 characters. Nothing was copied.");
+    const lines = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
+    const header = lines[0].split("|").map(untoken);
+    if (header[1] !== "4") return validateUnified(text, symbol);
+    if (header.length !== 24 || !/^\d+$/.test(header[22])) throw new Error("Invalid MSS lifecycle header.");
+    const rows = lines.slice(1).filter(line => line.startsWith("L|")).map(line => line.split("|").map(untoken));
+    const v3 = header.slice(0, 22);
+    v3[1] = "3";
+    if (v3[2] === "FULL" && v3[6] === "checkpoint") v3[6] = "latest";
+    const proof = validateUnified([v3.map(token).join("|"), ...lines.slice(1).filter(line => !line.startsWith("L|"))].join("\n"), symbol);
+    if (header[6] === "checkpoint") {
+      const bound = Number(header[7]?.split(":").at(-1));
+      if (!Number.isSafeInteger(bound) || bound < 1 || Array.from(proof.records.C.values()).some(state =>
+        !state[9] || !state[10] || !state[11] || Number(state[11]) > bound)) {
+        throw new Error("Invalid pinned MSS lifecycle checkpoint.");
+      }
+    }
+    const seen = new Set(), invalidations = new Set();
+    const fixedTime = value => Boolean(value && value.endsWith("-04:00") && timestamp(value) === value);
+    const number = value => typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value);
+    const fail = () => { throw new Error("Invalid MSS lifecycle or invalidation evidence."); };
+    if (rows.length !== Number(header[22]) || rows.length !== proof.records.U.size) fail();
+    for (const row of rows) {
+      const [, id, status, duration, invalidation, native, evidence, version, occurred, midpoint, publication, recorded] = row;
+      const original = proof.records.U.get(id);
+      if (!original || seen.has(id) || row.length !== 12 || !["INTACT","INVALIDATED","UNRESOLVED"].includes(status)
+        || (duration !== null && !/^\d+$/.test(duration))) fail();
+      seen.add(id);
+      if (status === "INVALIDATED") {
+        const broken = proof.records.C.get(original[6]);
+        if (!invalidation?.startsWith("mss-invalidation:") || invalidations.has(invalidation)
+          || !native?.startsWith(header[3] + ":") || !evidence || !version || !fixedTime(occurred)
+          || occurrenceKey(occurred) <= occurrenceKey(original[3]) || !number(midpoint)
+          || !/^\d+$/.test(publication || "") || !fixedTime(recorded)
+          || (header[7] && Number(publication) > Number(header[7].split(":").at(-1)))
+          || (original[2] === "bullish" ? compareDecimal(midpoint, broken[6]) >= 0 : compareDecimal(midpoint, broken[6]) <= 0)) fail();
+        invalidations.add(invalidation);
+      } else if (row.slice(4).some(value => value !== null)) fail();
+      if (header[23] && header[23] === invalidation && header[15] !== id) fail();
+    }
+    if (header[23] && (!invalidations.has(header[23]) || header[2] !== "SELECTED")) fail();
+    return {...proof, header, lifecycle: rows};
+  }
+
   function serialize(scope, { record = null, event = null, investigation = null, bundles = null, now = new Date() } = {}) {
     const limitations = new Set([...scope.limitations, ...(investigation?.limitations || [])]);
     if (record || investigation) {
@@ -527,26 +585,29 @@
     const unified = new Map();
     const sequences = new Map();
     const seals = new Map();
+    const lifecycle = new Map();
     for (const bundle of bundles || []) {
       for (const state of bundle.states) insert(canonical, state[1], state);
       insert(unified, bundle.event[1], bundle.event);
       insert(sequences, bundle.event[1], bundle.sequence);
       if (bundle.seal) insert(seals, bundle.event[1], bundle.seal);
+      if (bundle.lifecycle) insert(lifecycle, bundle.event[1], bundle.lifecycle);
     }
-    const header = ["EDGEZM", bundles ? 3 : 2, selection ? "SELECTED" : "FULL", scope.instrument.symbol, scope.instrument.id,
-      scope.ticker, selection ? scope.mode : "latest", scope.checkpoint, timestamp(scope.asOf), timestamp(now.toISOString()),
+    const header = ["EDGEZM", lifecycle.size ? 4 : bundles ? 3 : 2, selection ? "SELECTED" : "FULL", scope.instrument.symbol, scope.instrument.id,
+      scope.ticker, selection ? (scope.mode === "latest" ? "current" : scope.mode) : lifecycle.size && scope.mode === "checkpoint" ? "checkpoint" : "latest", scope.checkpoint, timestamp(scope.asOf), timestamp(now.toISOString()),
       zones.length, [...limitations].sort().join(",") || null, uniquePivots.size, bundles ? unified.size : uniqueMss.size,
       selection, investigation?.focus || record?.id, investigation?.origin,
       bundles ? bundles.at(-1)?.event[1] : shifts.at(-1)?.id,
-      ...(bundles ? [canonical.size, sequences.size, seals.size, uniqueMss.size] : [])].map(token).join("|");
+      ...(bundles ? [canonical.size, sequences.size, seals.size, uniqueMss.size] : []),
+      ...(lifecycle.size ? [lifecycle.size, investigation?.invalidationFocus] : [])].map(token).join("|");
     const sequenceLine = sequence ? ["S", investigation.focus, sequence.length, ...sequence].map(token).join("|") : null;
     const lines = [header, ...zones.map(({ line }) => line)];
-    for (const group of [uniquePivots, uniqueMss, canonical, unified, sequences, seals]) {
+    for (const group of [uniquePivots, uniqueMss, canonical, unified, sequences, seals, lifecycle]) {
       lines.push(...Array.from(group.values(), ({ line }) => line));
     }
     if (sequenceLine) lines.push(sequenceLine);
     const text = lines.join("\n");
-    if (bundles) validateUnified(text, scope.instrument.symbol);
+    if (bundles) validateLifecycle(text, scope.instrument.symbol);
     return {
       text, count: zones.length, pivotCount: uniquePivots.size, mssCount: bundles ? unified.size : uniqueMss.size,
       unavailable: (investigation?.unavailable ?? (record ? 0 : scope.omitted || 0)) + unavailableMss + partialMss,
@@ -637,6 +698,7 @@
       sequence: ["Q", id, states.length, ...states.map((state) => state[1])],
       sealed,
       seal: sealed && ["E", id, sealed.id, sealed.lifecycle, timestamp(sealed.proof.seal_recorded_at)],
+      lifecycle: lifecycleLine(event),
     };
   }
 
@@ -695,7 +757,8 @@
   }
 
   async function readUnified(symbol, scope, get, selectedId = null) {
-    const readout = await get(`/api/mss-intelligence/${encodeURIComponent(symbol)}`);
+    const suffix = scope.mode === "checkpoint" && scope.checkpoint ? `?${new URLSearchParams({checkpoint: scope.checkpoint})}` : "";
+    const readout = await get(`/api/mss-intelligence/${encodeURIComponent(symbol)}${suffix}`);
     if (readout.symbol !== symbol || !Array.isArray(readout.mss_history)
       || (scope.instrument.id && scope.instrument.id !== readout.canonical_instrument_id)) {
       throw new Error("Unified evidence could not be matched to this instrument.");
@@ -712,7 +775,16 @@
   }
 
   async function loadUnifiedSelected(symbol, event, get, currentScope) {
+    const selected = event;
+    event = event.originalBreak || event;
     const { bundles: [entry], readout } = await readUnified(symbol, currentScope, get, event.canonical_event_id);
+    if (selected.isInvalidation) {
+      const exactInvalidation = readout.invalidation_events?.find(item => `mss-invalidation:${item.event_id}` === selected.canonical_event_id);
+      if (!exactInvalidation || ["native_key", "version_id", "midpoint", "occurred_at"].some(field =>
+          selected.trigger?.[field] !== exactInvalidation.trigger[field])) {
+        throw new Error("The selected invalidation changed. Reopen the evidence and retry.");
+      }
+    }
     const exact = readout.mss_history.find((item) => `mss:${item.mss_id}` === event.canonical_event_id);
     if (event.trigger && [event.trigger, event.broken_pivot].some((ref, index) => {
       const latest = index ? exact.broken_pivot : exact.trigger;
@@ -726,6 +798,7 @@
     const limitations = items.length < keys.size ? ["mss_sequence_zone_projection_incomplete"] : [];
     return serialize(scope, { bundles: [entry.bundle], investigation: {
       selection: "MSS", focus: event.canonical_event_id, items, limitations,
+      invalidationFocus: selected.isInvalidation ? selected.canonical_event_id : null,
     } });
   }
 
@@ -785,30 +858,35 @@
     status.id = "symbolMappingStatus";
     status.setAttribute("role", "status");
     container.append(copy, tradingView, status);
+    let replayCheckpoint = null;
     copy.onclick = () => copyWithFeedback(copy, status, async () => {
-      const snapshot = await loadLatest(symbol, get);
+      const snapshot = replayCheckpoint
+        ? (() => loadSealed(symbol, replayCheckpoint, get).then(sealed => readScope(sealed.detail, {...sealed, ticker: tickerIdentity(symbol, sealed.detail)})))()
+        : loadLatest(symbol, get);
+      const resolvedSnapshot = await snapshot;
       if (!isCurrent()) throw new Error("The selected symbol changed. Nothing was copied.");
-      const payload = await loadUnifiedFull(symbol, get, snapshot);
+      const payload = await loadUnifiedFull(symbol, get, resolvedSnapshot);
       if (!isCurrent()) throw new Error("The selected symbol changed. Nothing was copied.");
       return payload;
     }, isCurrent);
     return {
       element: container,
-      setContext(detail, replay) {
+      setContext(detail, replay, checkpoint = null) {
+        replayCheckpoint = replay ? checkpoint || detail.evidence_snapshot?.verified_checkpoint || null : null;
         const ticker = tickerIdentity(symbol, detail);
         if (ticker) tradingView.href = tradingViewUrl(ticker);
         else tradingView.removeAttribute("href");
         tradingView.setAttribute("aria-disabled", String(!ticker));
         tradingView.textContent = ticker ? "TradingView ↗" : "TradingView unavailable";
         tradingView.title = ticker ? `Open ${ticker} on TradingView` : "TradingView ticker unavailable: no unique qualified source";
-        copy.title = replay ? "Copy latest available mapping, independent of Historical Replay" : "Copy the complete latest mapping";
-        copy.setAttribute("aria-label", replay ? "Copy Mapping (latest evidence)" : "Copy Mapping");
+        copy.title = replay ? "Copy mapping at the selected sealed checkpoint" : "Copy the complete latest mapping";
+        copy.setAttribute("aria-label", replay ? "Copy Mapping (selected checkpoint)" : "Copy Mapping");
       },
     };
   }
 
   const api = { tickerIdentity, tradingViewUrl, timestamp, nearMissEvidence, readScope, latestSnapshot, selectedZone, serialize,
-    loadLatest, loadSelectedMss, loadUnifiedFull, loadUnifiedSelected, validateUnified, mssInvestigation, writeClipboard, copyWithFeedback, controls };
+    loadLatest, loadSelectedMss, loadUnifiedFull, loadUnifiedSelected, validateUnified, validateLifecycle, mssInvestigation, writeClipboard, copyWithFeedback, controls };
   root.edgeZoneMapping = api;
   if (typeof module === "object" && module.exports) module.exports = api;
 })(globalThis);

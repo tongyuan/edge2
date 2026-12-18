@@ -6,6 +6,7 @@ import unittest
 from app.cel import CanonicalEvidenceLedger
 from app.cel_pivots import PivotConsumptionWitness, PivotJournal
 from app.cel_replay import CanonicalReplay
+from app.unified_mss import UnifiedMssEvidence
 from tests import test_cel_pivots as lineage
 
 
@@ -124,6 +125,14 @@ class CelProspectiveMssChecks(unittest.TestCase):
         current_crossing, = self.ledger.read(corrected, evidence_id=forming["trigger_migration_id"])
         self.assertNotEqual(current_crossing["version_id"], forming["trigger_migration_version_id"])
         self.assertTrue(any(row["eligibility"] == "ambiguous" for row in self.fixture.journal(corrected)))
+        unified = UnifiedMssEvidence(self.ledger)
+        before_correction = unified.read_checkpoint(self.symbol, forming_seal)
+        after_correction = unified.read_checkpoint(self.symbol, corrected)
+        self.assertEqual(before_correction["intact_counts"]["SELL"], 1)
+        self.assertEqual(after_correction["intact_counts"], {"BUY": 0, "SELL": 0})
+        self.assertEqual(after_correction["coverage"]["status"], "reconciliation_required")
+        self.assertEqual(after_correction["invalidation_events"], [])
+        self.assertEqual(unified.read_checkpoint(self.symbol, forming_seal), before_correction)
 
         for index, price in enumerate(("112.1", "112.2", "112.3"), 26):
             self.fixture.ingest(index, price)

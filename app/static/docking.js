@@ -75,6 +75,8 @@
       if (Number.isFinite(Number(context.windowSize)) && Number(context.windowSize) > 0) params.set("migration_size", String(Math.round(Number(context.windowSize))));
       if (context.selectedEventId) params.set("migration_event", String(context.selectedEventId));
       if (context.mssEventId) params.set("event", context.mssEventId);
+      if (Number.isFinite(Number(context.priceZoom))) params.set("migration_price_zoom", String(context.priceZoom));
+      if (["all", "intact", "selected", "off"].includes(context.mssMode)) params.set("mss_mode", context.mssMode);
       return `/mrz/symbols?${params}`;
     }
     if (feature !== "opportunity-map") throw new Error(`Unknown dock feature: ${feature}`);
@@ -169,7 +171,7 @@
       map_range: map?.rangeDays, map_view_start: map?.viewStart, map_view_end: map?.viewEnd, map_stdev: map?.stdev,
       map_stdev_timeframe: map?.stdevTimeframe, map_stdev_depth: map?.stdevDepth,
       migration_start: migration?.windowStart, migration_size: migration?.windowSize,
-      migration_price_zoom: migration?.priceZoom,
+      migration_price_zoom: migration?.priceZoom, mss_mode: migration?.mssMode,
     });
   }
 

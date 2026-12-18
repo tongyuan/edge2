@@ -49,6 +49,7 @@
     "MRZ_NEAR_MISS",
     "STRUCTURAL_TRANSITION",
     "STRUCTURAL_DEVELOPMENT",
+    "BULLISH_MSS", "BEARISH_MSS", "BULLISH_MSS_INVALIDATED", "BEARISH_MSS_INVALIDATED",
   ]);
   const LOCATION_TRANSITION_BUCKETS = [
     { key: "deep_discount", label: "Deep Discount", shortLabel: "Deep Disc." },
