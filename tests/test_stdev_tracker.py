@@ -145,7 +145,10 @@ class StdevTrackerIntegrationTests(unittest.TestCase):
             raise RuntimeError("STDEV tracker fixtures require the dedicated QA database")
         apply_migrations(cls.url)
         with transaction(cls.url) as connection, connection.cursor() as cursor:
+            # Disposable fixture reset only; re-enable journal guards before exercising behavior.
+            cursor.execute("SET LOCAL session_replication_role = replica")
             cursor.execute("TRUNCATE cel_epoch, cel_instrument RESTART IDENTITY CASCADE")
+            cursor.execute("SET LOCAL session_replication_role = origin")
         clean(cls.url)
         cls.client = TestClient(create_app(settings(cls.url)))
         cls.checkpoints = seed(cls.url, cls.client)

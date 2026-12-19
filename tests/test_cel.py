@@ -42,7 +42,10 @@ class CanonicalEvidenceLedgerTests(unittest.TestCase):
 
     def setUp(self):
         with transaction(self.url) as connection, connection.cursor() as cursor:
+            # Disposable fixture reset only; re-enable journal guards before exercising behavior.
+            cursor.execute("SET LOCAL session_replication_role = replica")
             cursor.execute("TRUNCATE cel_epoch, cel_instrument RESTART IDENTITY CASCADE")
+            cursor.execute("SET LOCAL session_replication_role = origin")
         clean(self.url)
         self.repository = EdgeRepository(self.url)
         self.ledger = CanonicalEvidenceLedger(self.url)

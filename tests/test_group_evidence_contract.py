@@ -37,7 +37,9 @@ class GroupEvidenceContractTests(unittest.TestCase):
 
     def test_structural_development_panel_removes_redundant_view_all(self) -> None:
         self.assertNotIn('"View All Events →"', OPPORTUNITY_JS)
-        self.assertIn('open.href = symbolWorkspaceHref(item.symbol, item.development_id)', OPPORTUNITY_JS)
+        self.assertIn('open.href = developmentWorkspaceHref(item)', OPPORTUNITY_JS)
+        self.assertIn('development: event.development_id, instrument_id: member.instrument_id, ...event.confirmation', OPPORTUNITY_JS)
+        self.assertIn('return symbolWorkspaceHref(item.symbol, item.development_id)', OPPORTUNITY_JS)
 
     def test_group_workspace_is_simplified_and_event_activity_is_canonical(self) -> None:
         group_renderer = OPPORTUNITY_JS.split("function renderGroup(target", 1)[1].split("async function renderSymbol", 1)[0]
@@ -80,7 +82,7 @@ class GroupEvidenceContractTests(unittest.TestCase):
 
     def test_group_radar_exposes_approved_columns_and_scoped_evidence_drawer(self) -> None:
         for label in ("Group", "Members", "IPDA Breadth (P / E / D)", "Location Flow",
-                      "Migration Structure", "Structure Breadth", "MSS Bias Breadth", "Tracker Events", "View"):
+                      "Migration Structure", "Structure Breadth", "Active MSS Breadth", "Tracker Events", "View"):
             self.assertIn(label, RADAR)
         self.assertIn('["NM", "ACT", "MRZ", "SD", "MSS"]', RADAR)
         self.assertIn('record.group_ids.includes(String(groupId))', RADAR)
@@ -165,7 +167,10 @@ class GroupEvidenceContractTests(unittest.TestCase):
         self.assertNotIn("group-coverage", RADAR)
         self.assertNotIn("group-coverage", JS)
         self.assertNotIn("breadthCoverage(", summary)
-        self.assertNotIn("coverageText(", summary)
+        self.assertIn("opportunityLimitation", summary)
+        self.assertIn("describeMetric(groupFilter", summary)
+        self.assertIn("describeMetric(unique", summary)
+        self.assertNotIn('element("small", "radar3-coverage", coverageText(', summary)
         self.assertIn("As of", summary)
         self.assertIn("Reconciliation evidence", summary)
         self.assertIn("breadthCoverage(stats)", RADAR.split("function structureDrawer(", 1)[1])
@@ -179,7 +184,7 @@ class GroupEvidenceContractTests(unittest.TestCase):
         self.assertIn('metric.addEventListener("click", () => renderTrackerDetail(tone))', renderer)
         self.assertIn('migrationMetric.addEventListener("click", () => renderTrackerDetail("migration"))', renderer)
         self.assertIn('ui?.symbolPath(symbol, { group, window, tab:', renderer)
-        self.assertIn('open.href = symbolWorkspaceHref(symbol, event, eventKind)', renderer)
+        self.assertIn('open.href = development ? developmentWorkspaceHref(development) : symbolWorkspaceHref(symbol, event, eventKind)', renderer)
         self.assertIn('link.href = ui.symbolPath(row.symbol,', RADAR)
         self.assertIn('event_kind: eventKinds[category]', RADAR)
         self.assertIn('return updatePath("/mrz/symbols", target)', FOUNDATION)

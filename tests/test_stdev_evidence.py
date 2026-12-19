@@ -106,7 +106,10 @@ class StdevIntegrationTests(unittest.TestCase):
 
     def setUp(self):
         with transaction(self.url) as db, db.cursor() as cursor:
+            # Disposable fixture reset only; re-enable journal guards before exercising behavior.
+            cursor.execute("SET LOCAL session_replication_role = replica")
             cursor.execute("TRUNCATE cel_epoch, cel_instrument CASCADE")
+            cursor.execute("SET LOCAL session_replication_role = origin")
         clean(self.url)
         self.settings = Settings("test", self.url, "test-webhook-secret", True, {}, 32768, "CRITICAL", cel_replay_enabled=True)
         self.client = TestClient(create_app(self.settings))
