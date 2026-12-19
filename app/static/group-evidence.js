@@ -846,6 +846,7 @@
             members: state.detail.group.members,
             groupEvolution: state.detail,
             breadth: state.radarBreadth?.windows[state.radarWindow]?.groups[String(state.detail.group.id)],
+            breadthMembers: state.radarBreadth?.windows[state.radarWindow]?.members,
             opportunities: state.radarOpportunities,
             trackerDetail, flowInspector,
             membersView: state.radarWindow ? liveEvolutionMembers(state.detail) : null,

@@ -12,12 +12,12 @@ from app.cel_capture import CelIntegrityError, digest
 from app.opportunity_intelligence import iso
 from app.repository import LOCATION_HISTORY_WINDOWS, observation_from_row
 from app.structural_intelligence import (
-    _confirmed_pivots, _meaningful_extension, canonical_states, classify_structural_history,
+    DEVELOPMENT_CATEGORIES, _confirmed_pivots, _meaningful_extension, canonical_states, classify_structural_history,
 )
 from app.validation import normalize_symbol
 
 
-CATEGORIES = ("HH", "HL", "LH", "LL")
+CATEGORIES = DEVELOPMENT_CATEGORIES
 OUTCOMES = (*CATEGORIES, "no_development", "insufficient", "unavailable")
 HIGH_TYPES = {"HIGH", "HH", "LH", "EH"}
 MRZ_KINDS = ("MRZ_ACTIVATED", "MRZ_MIGRATED")

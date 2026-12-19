@@ -8,8 +8,8 @@ DECLARE
     boundary timestamptz;
 BEGIN
     IF COALESCE((SELECT max(version) FROM public.schema_migrations), '') NOT IN
-        ('034_unified_mss_notifications.sql', '035_independent_mss_invalidation_notifications.sql') THEN
-        RAISE EXCEPTION 'Structural Development cutover requires a validated schema 034 or 035';
+        ('034_unified_mss_notifications.sql', '035_independent_mss_invalidation_notifications.sql', '036_equal_structural_developments.sql') THEN
+        RAISE EXCEPTION 'Structural Development cutover requires a validated schema 034, 035 or 036';
     END IF;
     SELECT * INTO STRICT release FROM public.structural_development_alert_release
     WHERE singleton FOR UPDATE;

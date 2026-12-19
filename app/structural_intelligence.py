@@ -16,6 +16,8 @@ from typing import Any, Mapping, Sequence
 
 DETECTOR_VERSION = "SI-1.1.0"
 SCHEMA_VERSION = "structural-intelligence.v2"
+DEVELOPMENT_CATEGORIES = ("HH", "HL", "LH", "LL", "EH", "EL")
+EQUAL_DEVELOPMENT_TYPES = frozenset(("EH", "EL"))
 
 ROUTE_HYPOTHESIS_LABELS = {
     "BTD_SUPPORTIVE": "BTD-supportive",
@@ -425,6 +427,8 @@ def meaningful_development(previous: Mapping[str, Any] | None, current: Mapping[
         return None
     kind = str(development.get("type", ""))
     maturity = str(development.get("maturity", ""))
-    if kind not in {"HL", "LH", "HH", "LL"} or maturity not in {"developing", "confirmed"}:
+    if kind not in DEVELOPMENT_CATEGORIES or maturity not in {"developing", "confirmed"}:
+        return None
+    if kind in EQUAL_DEVELOPMENT_TYPES and maturity != "confirmed":
         return None
     return dict(development)

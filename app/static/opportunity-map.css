@@ -470,18 +470,30 @@ body.opportunity-map-maximized { overflow: hidden; }
   text-align: center;
 }
 .symbol-mapping-actions a[aria-disabled="true"] { opacity: .6; }
-.opportunity-panel-heading #symbolMappingStatus:not(:empty) {
-  position: absolute;
-  top: calc(100% + 3px);
-  left: 0;
-  z-index: 2;
-  padding: 3px 6px;
-  border-radius: 4px;
-  color: #dce8f4;
+/* One shared placement for mapping and selected-evidence confirmations.
+   Fixed positioning never changes the chart toolbar or evidence grid. */
+#symbolMappingStatus:empty, .symbol-copy-feedback:empty { display: none; }
+.copy-feedback:not(:empty) {
+  position: fixed;
+  inset: auto 16px max(16px, env(safe-area-inset-bottom)) auto;
+  z-index: 20000;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 9px 12px;
+  border-radius: 6px;
   background: #182733;
+  border: 1px solid #355169;
+  color: #dce8f4;
+  font-size: .8rem;
+  line-height: 1.35;
+  box-shadow: 0 4px 16px #0006;
   pointer-events: none;
+  opacity: 1;
+  transition: opacity 200ms ease;
 }
-.opportunity-panel-heading #symbolMappingStatus:empty { display: none; }
+.copy-feedback.copy-feedback-fading { opacity: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .copy-feedback { transition: none; }
+}
 
 .stdev-route-BTD { color: #48dfb6; }
 .stdev-route-STR { color: #ff808b; }

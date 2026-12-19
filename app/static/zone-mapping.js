@@ -474,23 +474,40 @@
     return { header, records };
   }
 
-  function lifecycleLine(event) {
+  function hasOriginatingPivot(event) {
+    return ["MSS-LIFECYCLE-2", "MSS-LIFECYCLE-3", "MSS-LIFECYCLE-4"].includes(event.lifecycle_version);
+  }
+
+  function lifecycleLine(event, sequence) {
     if (!event.validity) return null;
     const inv = event.invalidation;
-    return ["L", `mss:${event.mss_id}`, event.validity,
+    const row = ["L", `mss:${event.mss_id}`, event.validity,
       event.lifecycle_duration_seconds == null ? null : Math.floor(event.lifecycle_duration_seconds),
       inv ? `mss-invalidation:${inv.event_id}` : null,
       inv?.trigger?.native_key, inv?.trigger?.evidence_id, inv?.trigger?.version_id,
       inv ? timestamp(inv.occurred_at) : null, inv ? decimal(inv.trigger.midpoint) : null,
       inv?.trigger?.publication_no, inv?.provenance?.publication_recorded_at
         ? timestamp(inv.provenance.publication_recorded_at) : null];
+    if (!hasOriginatingPivot(event)) return row;
+    const anchor = event.invalidation_pivot;
+    const keyFor = ref => {
+      const state = sequence.find(candidate => (ref.version_id && candidate.version_id === ref.version_id)
+        || (ref.native_key && candidate.native_key === ref.native_key));
+      if (!state || state.version_id !== ref.version_id || timestamp(state.occurred_at) !== timestamp(ref.occurred_at)
+        || compareDecimal(decimal(state.midpoint), decimal(ref.midpoint)) !== 0) {
+        throw new Error("The originating invalidation pivot does not match the canonical trigger sequence.");
+      }
+      return state.native_key || `v:${state.version_id}`;
+    };
+    return [...row, ...(anchor ? [keyFor(anchor),anchor.classification,keyFor(anchor.confirmation)] : [null,null,null])];
   }
 
   function validateLifecycle(text, symbol) {
     if (text.length > pineTextLimit) throw new Error("The complete mapping exceeds 40,960 characters. Nothing was copied.");
     const lines = text.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n");
     const header = lines[0].split("|").map(untoken);
-    if (header[1] !== "4") return validateUnified(text, symbol);
+    if (!["4","5"].includes(header[1])) return validateUnified(text, symbol);
+    const corrected = header[1] === "5";
     if (header.length !== 24 || !/^\d+$/.test(header[22])) throw new Error("Invalid MSS lifecycle header.");
     const rows = lines.slice(1).filter(line => line.startsWith("L|")).map(line => line.split("|").map(untoken));
     const v3 = header.slice(0, 22);
@@ -512,19 +529,36 @@
     for (const row of rows) {
       const [, id, status, duration, invalidation, native, evidence, version, occurred, midpoint, publication, recorded] = row;
       const original = proof.records.U.get(id);
-      if (!original || seen.has(id) || row.length !== 12 || !["INTACT","INVALIDATED","UNRESOLVED"].includes(status)
+      if (!original || seen.has(id) || row.length !== (corrected ? 15 : 12) || !["INTACT","INVALIDATED","UNRESOLVED"].includes(status)
         || (duration !== null && !/^\d+$/.test(duration))) fail();
       seen.add(id);
+      let threshold = proof.records.C.get(original[6]);
+      if (corrected) {
+        const [anchorKey, kind, confirmedKey] = row.slice(12);
+        if (anchorKey === null && kind === null && confirmedKey === null) {
+          if (status !== "UNRESOLVED") fail();
+          threshold = null;
+        } else {
+          const q = proof.records.Q.get(id).slice(3);
+          const index = q.indexOf(anchorKey), known = q.indexOf(confirmedKey);
+          const anchor = proof.records.C.get(anchorKey), confirmation = proof.records.C.get(confirmedKey);
+          const before = proof.records.C.get(q[index-1]);
+          if (!anchor || !confirmation || !before || index <= q.indexOf(original[6]) || known !== index+1
+            || known > q.indexOf(original[4]) || !(original[2] === "bullish" ? ["HL", "LL", "EL"] : ["LH", "HH", "EH"]).includes(kind)
+            || (original[2] === "bullish" ? compareDecimal(anchor[6],before[6]) >= 0 || compareDecimal(confirmation[6],anchor[6]) <= 0
+              : compareDecimal(anchor[6],before[6]) <= 0 || compareDecimal(confirmation[6],anchor[6]) >= 0)) fail();
+          threshold = anchor;
+        }
+      }
       if (status === "INVALIDATED") {
-        const broken = proof.records.C.get(original[6]);
         if (!invalidation?.startsWith("mss-invalidation:") || invalidations.has(invalidation)
           || !native?.startsWith(header[3] + ":") || !evidence || !version || !fixedTime(occurred)
           || occurrenceKey(occurred) <= occurrenceKey(original[3]) || !number(midpoint)
           || !/^\d+$/.test(publication || "") || !fixedTime(recorded)
           || (header[7] && Number(publication) > Number(header[7].split(":").at(-1)))
-          || (original[2] === "bullish" ? compareDecimal(midpoint, broken[6]) >= 0 : compareDecimal(midpoint, broken[6]) <= 0)) fail();
+          || (!threshold || (original[2] === "bullish" ? compareDecimal(midpoint, threshold[6]) >= 0 : compareDecimal(midpoint, threshold[6]) <= 0))) fail();
         invalidations.add(invalidation);
-      } else if (row.slice(4).some(value => value !== null)) fail();
+      } else if (row.slice(4,12).some(value => value !== null)) fail();
       if (header[23] && header[23] === invalidation && header[15] !== id) fail();
     }
     if (header[23] && (!invalidations.has(header[23]) || header[2] !== "SELECTED")) fail();
@@ -593,7 +627,7 @@
       if (bundle.seal) insert(seals, bundle.event[1], bundle.seal);
       if (bundle.lifecycle) insert(lifecycle, bundle.event[1], bundle.lifecycle);
     }
-    const header = ["EDGEZM", lifecycle.size ? 4 : bundles ? 3 : 2, selection ? "SELECTED" : "FULL", scope.instrument.symbol, scope.instrument.id,
+    const header = ["EDGEZM", lifecycle.size ? ([...lifecycle.values()].some(record => record.line.split("|").length === 15) ? 5 : 4) : bundles ? 3 : 2, selection ? "SELECTED" : "FULL", scope.instrument.symbol, scope.instrument.id,
       scope.ticker, selection ? (scope.mode === "latest" ? "current" : scope.mode) : lifecycle.size && scope.mode === "checkpoint" ? "checkpoint" : "latest", scope.checkpoint, timestamp(scope.asOf), timestamp(now.toISOString()),
       zones.length, [...limitations].sort().join(",") || null, uniquePivots.size, bundles ? unified.size : uniqueMss.size,
       selection, investigation?.focus || record?.id, investigation?.origin,
@@ -614,43 +648,99 @@
     };
   }
 
-  function writeClipboard(createPayload) {
-    let payload;
+  let latestCopy = 0;
+  let previousWrite = Promise.resolve();
+  let cancelPreparation = () => {};
+  let visibleFeedback = null;
+  let fadeTimer = null;
+  let clearTimer = null;
+
+  function writeClipboard(createPayload, isCurrent = () => true) {
+    const request = ++latestCopy;
+    cancelPreparation();
     const clipboard = root.navigator?.clipboard;
     if (!root.isSecureContext || !clipboard) return Promise.reject(new Error("Clipboard access requires a secure browser context."));
-    if (clipboard.write && root.ClipboardItem) {
-      const text = Promise.resolve().then(createPayload).then((result) => {
-        payload = result;
-        return new Blob([result.text], { type: "text/plain" });
-      });
-      // Start writing in the click handler. WebKit may require transient activation.
-      try {
-        return clipboard.write([new root.ClipboardItem({ "text/plain": text })]).then(() => payload);
-      } catch (error) {
-        text.catch(() => {});
-        return Promise.reject(error);
-      }
-    }
-    if (!clipboard.writeText) return Promise.reject(new Error("Clipboard writing is unavailable in this browser."));
-    return Promise.resolve().then(createPayload).then(async (result) => {
-      await clipboard.writeText(result.text);
+
+    // Prepare asynchronously, but release data to the clipboard in click order.
+    // A superseded preparation cannot write after a newer action succeeds.
+    const prior = previousWrite;
+    const payload = Promise.resolve().then(createPayload);
+    let released = false;
+    const cancelled = new Promise((_, reject) => {
+      cancelPreparation = () => {
+        if (!released) reject(new Error("Copy superseded."));
+      };
+    });
+    const prepared = Promise.all([payload, prior]).then(([result]) => {
+      if (request !== latestCopy || !isCurrent()) throw new Error("Copy superseded.");
+      released = true;
       return result;
     });
+    const ready = Promise.race([prepared, cancelled]);
+    let operation;
+    if (clipboard.write && root.ClipboardItem) {
+      // Invoke write during the click itself for WebKit transient activation.
+      // The deferred blob waits for the previous write to settle.
+      const text = ready.then(result => new Blob([result.text], { type: "text/plain" }));
+      // A browser may refuse a write without consuming its promised data.
+      text.catch(() => {});
+      try {
+        operation = clipboard.write([new root.ClipboardItem({ "text/plain": text })]).then(() => ready);
+      } catch (error) {
+        text.catch(() => {});
+        operation = Promise.reject(error);
+      }
+    } else if (clipboard.writeText) {
+      operation = ready.then(async result => {
+        await clipboard.writeText(result.text);
+        return result;
+      });
+    } else {
+      ready.catch(() => {});
+      operation = Promise.reject(new Error("Clipboard writing is unavailable in this browser."));
+    }
+    // A cancelled intermediate preparation cannot release a later write
+    // ahead of an older, already-started clipboard write.
+    previousWrite = Promise.allSettled([prior, operation]).then(() => {});
+    return operation;
+  }
+
+  function presentCopyFeedback(status, message) {
+    root.clearTimeout(fadeTimer);
+    root.clearTimeout(clearTimer);
+    if (visibleFeedback && visibleFeedback !== status) {
+      visibleFeedback.textContent = "";
+      visibleFeedback.classList.remove("copy-feedback-fading");
+    }
+    visibleFeedback = status;
+    status.classList.add("copy-feedback");
+    status.classList.remove("copy-feedback-fading");
+    status.textContent = message;
+    fadeTimer = root.setTimeout(() => {
+      status.classList.add("copy-feedback-fading");
+      clearTimer = root.setTimeout(() => {
+        if (visibleFeedback === status) {
+          status.textContent = "";
+          status.classList.remove("copy-feedback-fading");
+          visibleFeedback = null;
+        }
+      }, 200);
+    }, 3000);
   }
 
   async function copyWithFeedback(button, status, createPayload, isCurrent = () => true) {
-    button.disabled = true;
-    status.textContent = "Copying…";
+    const operation = writeClipboard(createPayload, isCurrent);
+    const request = latestCopy;
     try {
-      const result = await writeClipboard(createPayload);
+      const result = await operation;
+      if (request !== latestCopy || !isCurrent()) return;
       const shifts = result.mssCount ? ` · ${result.mssCount} MSS` : "";
-      if (isCurrent()) status.textContent = `Copied ${result.count} ${result.count === 1 ? "zone" : "zones"}${shifts}.`;
+      presentCopyFeedback(status, `Copied ${result.count} ${result.count === 1 ? "zone" : "zones"}${shifts}.`);
     } catch (error) {
-      if (isCurrent()) status.textContent = error.name === "NotAllowedError"
+      if (request !== latestCopy || !isCurrent()) return;
+      presentCopyFeedback(status, error.name === "NotAllowedError"
         ? "Clipboard access was denied. Check browser permissions and try again."
-        : `Copy failed. ${error.message || "Check clipboard access and retry."}`;
-    } finally {
-      if (isCurrent()) button.disabled = false;
+        : `Copy failed. ${error.message || "Check clipboard access and retry."}`);
     }
   }
 
@@ -698,7 +788,7 @@
       sequence: ["Q", id, states.length, ...states.map((state) => state[1])],
       sealed,
       seal: sealed && ["E", id, sealed.id, sealed.lifecycle, timestamp(sealed.proof.seal_recorded_at)],
-      lifecycle: lifecycleLine(event),
+      lifecycle: lifecycleLine(event, sequence),
     };
   }
 
@@ -791,6 +881,11 @@
       return ["native_key", "version_id", "midpoint", "occurred_at"].some((field) => ref?.[field] !== latest?.[field]);
     })) {
       throw new Error("The selected MSS evidence changed. Reopen the event and retry.");
+    }
+    const anchorIdentity = anchor => anchor && [anchor.native_key,anchor.version_id,anchor.midpoint,anchor.classification,
+      anchor.confirmation?.native_key,anchor.confirmation?.version_id,anchor.confirmation?.occurred_at];
+    if (hasOriginatingPivot(event) && JSON.stringify(anchorIdentity(event.invalidation_pivot)) !== JSON.stringify(anchorIdentity(exact.invalidation_pivot))) {
+      throw new Error("The originating invalidation reference changed. Reopen the event and retry.");
     }
     const scope = { ...(entry.scope || currentScope), instrument: { symbol, id: readout.canonical_instrument_id } };
     const keys = new Set(entry.bundle.sequence.slice(3));

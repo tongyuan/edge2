@@ -94,4 +94,36 @@ global.document = { querySelector: (selector) => selector === "#migrationRecordD
 path.dismissDetail();
 assert.equal(detail.hidden, true, "tapping blank chart space can dismiss the selected-state evidence dialog");
 
+
+// Overlapping active and historical references, including two invalidations at one migration.
+const plot = {left:55, right:320, top:38, bottom:280};
+const history = [{event_key:"a",time:0,midpoint:110,chainId:"x"},{event_key:"b",time:1,midpoint:130,chainId:"x"},{event_key:"c",time:2,midpoint:120,chainId:"x"},{event_key:"d",time:3,midpoint:100,chainId:"x"}];
+const cx = row => 55 + row.time * 70, cy = price => 260 - price;
+const activeMss = {brokenStateKey:"a",stateKey:"b",previousStateKey:"a",broken_reference:{midpoint:"110"},validity:"INTACT"};
+const invalidMss = {...activeMss,invalidatingStateKey:"d",validity:"INVALIDATED"};
+assert.equal(path.mssGeometry(activeMss,history,history,cx,cy,plot).referenceLine.end, plot.right);
+const ended = path.mssGeometry(invalidMss,history,history,cx,cy,plot).referenceLine;
+assert.equal(ended.end,cx(history[3]));
+assert.equal(ended.y,cy(110));
+assert.equal(ended.price,"110");
+const callouts = ["Bullish MSS","Bearish MSS","Bearish MSS Invalidated","Bullish MSS Invalidated"].map(title => ({title,point:{x:250,y:150},width:162,height:37,line:{start:55,end:265,y:150}}));
+const layouts = path.placeMssCallouts(callouts,[{cx:250,cy:150}],plot);
+assert.equal(layouts.length,4);
+for(const rect of layouts){
+  assert.ok(rect.x>=plot.left && rect.x+rect.width<=plot.right && rect.y>=plot.top && rect.y+rect.height<=plot.bottom);
+  assert.ok(layouts.filter(other=>other!==rect).every(other=>rect.x+rect.width<=other.x || other.x+other.width<=rect.x || rect.y+rect.height<=other.y || other.y+other.height<=rect.y));
+}
+
 console.log("Migration path tests passed");
+
+// A migration shared by an actual invalidation and an opposing trigger gets
+// one amber marker, with both canonical events available to the click cycle.
+const bull = {canonical_event_id:"bull",stateKey:"b",direction:"BUY"};
+const bear = {canonical_event_id:"bear",stateKey:"d",direction:"SELL"};
+const invalidation = {canonical_event_id:"inv",stateKey:"d",direction:"BUY",isInvalidation:true};
+const groups = path.groupMssMarkers([bull,bear,invalidation,invalidation]);
+assert.equal(groups.size,2);
+assert.deepEqual(groups.get("b"),{events:[bull],color:"#31ebbc",kind:"bullish"});
+assert.deepEqual(groups.get("d"),{events:[bear,invalidation],color:"#ffc45c",kind:"invalidation"});
+assert.equal(path.groupMssMarkers([bear]).get("d").color,"#ff727d");
+assert.equal(path.groupMssMarkers([]).size,0);

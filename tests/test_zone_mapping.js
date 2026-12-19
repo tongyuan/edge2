@@ -327,3 +327,170 @@ test("v4 XAUUSD lifecycle has stable original and invalidation identities and no
   assert.throws(()=>mapping.validateLifecycle(v4("malformed-equality"),"XAUUSD"));
   assert.throws(()=>mapping.validateLifecycle(v4("full-XAUUSD")+"\n"+v4("full-XAUUSD").split("\n").find(line=>line.startsWith("L|")),"XAUUSD"));
 });
+
+test("v5 separates the originating pivot from the broken trigger and rejects equality", () => {
+  const sample = name => readFileSync(join(__dirname,"../docs/interface/examples/edgezm-v5",name+".txt"),"utf8");
+  const full = mapping.validateLifecycle(sample("full-XAUUSD"),"XAUUSD");
+  assert.deepEqual(full.lifecycle.map(row=>row[2]), ["INTACT","INTACT"]);
+  const bearish = full.lifecycle.find(row=>row[13]==="LH");
+  assert.equal(full.records.C.get(bearish[12])[6],"3703.3325");
+  assert.equal(full.records.C.get(full.records.U.get(bearish[1])[6])[6],"3662.385");
+  for(const cp of [2200,2354]) assert.deepEqual(mapping.validateLifecycle(sample(`checkpoint-${cp}-XAUUSD`),"XAUUSD").lifecycle.map(row=>row[2]),["INTACT","INTACT"]);
+  const invalid = mapping.validateLifecycle(sample("selected-ZECUSDT-invalidation"),"ZECUSDT");
+  assert.equal(invalid.lifecycle[0][2],"INVALIDATED");
+  assert.throws(()=>mapping.validateLifecycle(sample("malformed-equality"),"ZECUSDT"));
+  assert.throws(()=>mapping.validateLifecycle(sample("malformed-broken-anchor"),"ZECUSDT"));
+});
+
+test("v5 preserves original proof and accepts confirmed HH/LL originating swings", () => {
+  const sample = name => readFileSync(join(__dirname, "../docs/interface/examples/edgezm-v5", name + ".txt"), "utf8");
+  for (const [name, symbol, kind, status, price] of [
+    ["selected-ZECUSDT-bearish-HH", "ZECUSDT", "HH", "INTACT", "1305.725"],
+    ["selected-BTCUSDT-bullish-LL-invalidated", "BTCUSDT", "LL", "INVALIDATED", "77543.12"],
+  ]) {
+    const text = sample(name);
+    const result = mapping.validateLifecycle(text, symbol);
+    const lifecycle = result.lifecycle[0];
+    assert.equal(lifecycle[13], kind);
+    assert.equal(lifecycle[2], status);
+    assert.equal(result.records.C.get(lifecycle[12])[6], price);
+    const mutate = change => text.split("\n").map(line => {
+      if (!line.startsWith("L|")) return line;
+      const values = line.split("|");
+      change(values);
+      return values.join("|");
+    }).join("\n");
+    const wrongSide = kind === "HH" ? "LL" : "HH";
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[13] = wrongSide;}), symbol));
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[13] = kind === "HH" ? "EL" : "EH";}), symbol));
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[13] = kind === "HH" ? "HIGH" : "LOW";}), symbol));
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[12] = row[14];}), symbol));
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[14] = row[12];}), symbol));
+    if (status === "INVALIDATED") {
+      assert.throws(() => mapping.validateLifecycle(mutate(row => {row[9] = price;}), symbol));
+    }
+  }
+  assert.throws(() => mapping.validateLifecycle(sample("malformed-LL-equality"), "BTCUSDT"));
+});
+
+test("v5 accepts EL and EH anchored invalidations and still requires strict crossing and exact lineage", () => {
+  const sample = name => readFileSync(join(__dirname, "../docs/interface/examples/edgezm-v5", name + ".txt"), "utf8");
+  for (const [file, symbol, kind, price] of [
+    ["selected-SPXUSDT-bullish-EL-exact-invalidation", "SPXUSDT", "EL", "0.46495"],
+    ["synthetic-QAEH-EH-exact-invalidation", "QAEH", "EH", "145.15"],
+  ]) {
+    const text = sample(file);
+    const validated = mapping.validateLifecycle(text, symbol);
+    const event = validated.lifecycle[0];
+    assert.equal(event[2], "INVALIDATED");
+    assert.equal(event[13], kind);
+    assert.equal(validated.records.C.get(event[12])[6], price);
+    assert.equal(validated.header[23], event[4]);
+    const mutate = transform => text.split("\n").map(line => {
+      if (!line.startsWith("L|")) return line;
+      const fields = line.split("|");
+      transform(fields);
+      return fields.join("|");
+    }).join("\n");
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[9] = price;}), symbol));
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[13] = kind === "EL" ? "EH" : "EL";}), symbol));
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[12] = row[14];}), symbol));
+    assert.throws(() => mapping.validateLifecycle(mutate(row => {row[14] = row[12];}), symbol));
+  }
+  assert.throws(() => mapping.validateLifecycle(sample("malformed-EH-equality"), "QAEH"));
+});
+
+test("copy confirmations are exclusive, success-only, expire and preserve the latest clipboard payload", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const secure = globalThis.isSecureContext;
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const timers = new Map();
+  let sequence = 0, clipboard = "", denied = false;
+  const status = () => {
+    const classes = new Set();
+    return { textContent: "", classList: { add: c => classes.add(c), remove: c => classes.delete(c), contains: c => classes.has(c) } };
+  };
+  const mappingStatus = status(), selectedStatus = status();
+  const full = {text:"FULL", count:28, mssCount:4};
+  const selected = {text:"SELECTED", count:6, mssCount:1};
+  Object.defineProperty(globalThis, "navigator", {configurable:true,value:{clipboard:{writeText:async text => {
+    if (denied) throw Object.assign(new Error("Denied"),{name:"NotAllowedError"});
+    clipboard=text;
+  }}}});
+  globalThis.isSecureContext = true;
+  globalThis.setTimeout = (fn, delay) => {const id = ++sequence; timers.set(id,{fn,delay}); return id;};
+  globalThis.clearTimeout = id => timers.delete(id);
+  try {
+    const copy = (target, payload) => mapping.copyWithFeedback({},target,()=>payload);
+    await copy(mappingStatus,full);
+    assert.equal(clipboard,"FULL");
+    assert.equal(mappingStatus.textContent,"Copied 28 zones · 4 MSS.");
+    await copy(selectedStatus,selected);
+    assert.equal(clipboard,"SELECTED");
+    assert.equal(mappingStatus.textContent,"");
+    assert.equal(selectedStatus.textContent,"Copied 6 zones · 1 MSS.");
+    await copy(mappingStatus,full);
+    assert.equal(clipboard,"FULL");
+    assert.equal(selectedStatus.textContent,"");
+    // The older slow payload must never overwrite the later request.
+    let release;
+    const slow = new Promise(resolve => { release = resolve; });
+    const stale = copy(mappingStatus,slow);
+    await copy(selectedStatus,selected);
+    release(full);
+    await stale;
+    assert.equal(clipboard,"SELECTED");
+    assert.equal(mappingStatus.textContent,"");
+    assert.equal(selectedStatus.textContent,"Copied 6 zones · 1 MSS.");
+    const timer = [...timers.entries()].find(([,timer]) => timer.delay===3000);
+    assert.ok(timer,"three-second fade is scheduled");
+    timers.delete(timer[0]); timer[1].fn();
+    assert.equal(selectedStatus.classList.contains("copy-feedback-fading"),true);
+    const clear = [...timers.values()].find(timer => timer.delay===200);
+    clear.fn();
+    assert.equal(selectedStatus.textContent,"");
+    denied=true;
+    await copy(mappingStatus,full);
+    assert.match(mappingStatus.textContent,/denied/);
+    assert.equal(clipboard,"SELECTED");
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis,"navigator",descriptor); else delete globalThis.navigator;
+    globalThis.isSecureContext=secure;
+    globalThis.setTimeout=originalSetTimeout; globalThis.clearTimeout=originalClearTimeout;
+  }
+});
+
+test("native ClipboardItem writes serialize even when copying rapidly during a physical write", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis,"navigator");
+  const secure = globalThis.isSecureContext;
+  const originalItem = globalThis.ClipboardItem;
+  const writes = [];
+  let releaseFirst;
+  const firstPhysical = new Promise(resolve => {releaseFirst=resolve;});
+  let started;
+  const firstStarted = new Promise(resolve => {started=resolve;});
+  class Item { constructor(data) { this.data=data; } }
+  Object.defineProperty(globalThis,"navigator",{configurable:true,value:{clipboard:{write:async ([item])=>{
+    const value = await (await item.data["text/plain"]).text();
+    if (value==="FULL1") {started(); await firstPhysical;}
+    writes.push(value);
+  }}}});
+  globalThis.isSecureContext=true; globalThis.ClipboardItem=Item;
+  try {
+    const payload=text=>({text,count:1,mssCount:0});
+    const first=mapping.writeClipboard(()=>payload("FULL1"));
+    await firstStarted;
+    const second=mapping.writeClipboard(()=>payload("SELECTED"));
+    const third=mapping.writeClipboard(()=>payload("FULL2"));
+    const outcomes=Promise.allSettled([first,second,third]);
+    await Promise.resolve();
+    assert.deepEqual(writes,[]);
+    releaseFirst();
+    await outcomes;
+    assert.deepEqual(writes,["FULL1","FULL2"]);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis,"navigator",descriptor); else delete globalThis.navigator;
+    globalThis.isSecureContext=secure; globalThis.ClipboardItem=originalItem;
+  }
+});

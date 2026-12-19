@@ -103,22 +103,22 @@ class MigrationRegimeTests(TestCase):
         self.assertEqual(result["history"][-1]["outcome"], "opposing_mss")
 
     def test_same_migration_failure_precedes_maturity_in_both_directions(self):
-        improving = self.descending + [148, 142, 155]
+        improving = self.descending + [112, 148, 142, 155]
         for prefix, mature_price, failure_price, original, mature, next_transition, second in (
-            (improving, 144, 139, "descending", "ascending", "transitional_deteriorating", "HH"),
-            ([300 - price for price in improving], 156, 161, "ascending", "descending", "transitional_improving", "LL"),
+            (improving, 144, 111, "descending", "ascending", "transitional_deteriorating", "HH"),
+            ([300 - price for price in improving], 156, 189, "ascending", "descending", "transitional_improving", "LL"),
         ):
             with self.subTest(original=original):
                 failed_rows = migration_rows(prefix + [failure_price])
                 pivot = classify_structural_history(failed_rows, checkpoint_ordered=True)["pivots"][-1]
-                self.assertEqual((pivot["type"], pivot["confirmation_event_key"]), (second, "FIX:state:11"))
+                self.assertEqual((pivot["type"], pivot["confirmation_event_key"]), (second, "FIX:state:12"))
                 failed = self.project(prefix + [failure_price])
                 regime = failed["migration_regime"]
                 closing = regime["history"][-1]
                 self.assertEqual(regime["code"], original)
                 self.assertIsNone(regime["transition"])
                 self.assertEqual(closing["outcome"], "support_invalidated")
-                self.assertEqual(closing["supporting_mss"][0]["invalidation"]["sequence"], 11)
+                self.assertEqual(closing["supporting_mss"][0]["invalidation"]["sequence"], 12)
                 self.assertEqual(closing["opposing_mss"]["mss_id"], failed["mss_history"][-1]["mss_id"])
 
                 later_price = 130 if original == "descending" else 170
@@ -126,20 +126,17 @@ class MigrationRegimeTests(TestCase):
                 self.assertEqual(matured["history"][-1]["outcome"], "matured")
                 self.assertEqual(matured["code"], next_transition)
                 self.assertEqual(matured["transition"]["previous_established_regime"], mature)
-                self.assertEqual(matured["transition"]["commencement"]["sequence"], 12)
+                self.assertEqual(matured["transition"]["commencement"]["sequence"], 13)
 
-    def test_restoring_structure_without_new_mss_leaves_opportunity_closed(self):
-        improving = self.descending + [148, 135]
-        for prices, original in (
-            (improving, "descending"),
-            ([300 - price for price in improving], "ascending"),
-        ):
-            with self.subTest(original=original):
+    def test_recrossing_broken_pivot_does_not_fail_transition_before_origin_crossing(self):
+        improving = self.descending + [112, 148, 135]
+        for prices, transition in ((improving, "transitional_improving"),
+                                  ([300 - p for p in improving], "transitional_deteriorating")):
+            with self.subTest(transition=transition):
                 result = self.project(prices)
-                self.assertEqual(len(result["mss_history"]), 1)
-                self.assertEqual(result["migration_regime"]["code"], original)
-                self.assertEqual(sum(result["intact_counts"].values()), 0)
-                self.assertTrue(result["invalidation_events"])
+                self.assertEqual(result["migration_regime"]["code"], transition)
+                self.assertEqual(sum(result["intact_counts"].values()), 1)
+                self.assertFalse(result["invalidation_events"])
 
     def test_retained_canonical_history_can_establish_once_its_pair_confirms(self):
         retained = migration_rows(self.descending)

@@ -43,6 +43,7 @@ from app.structure import (
     ipda_directional_context,
 )
 from app.structural_intelligence import (
+    DEVELOPMENT_CATEGORIES, EQUAL_DEVELOPMENT_TYPES,
     classify_structural_history,
     meaningful_development,
     persisted_route_hypothesis,
@@ -929,7 +930,8 @@ class EdgeRepository:
                 event.trigger_event_id, event.created_at AS first_known_at,
                 event.new_core_mrz_lower, event.new_core_mrz_upper,
                 event.new_core_mrz_midpoint,
-                trigger.observation_price_tick AS instrument_tick
+                trigger.observation_price_tick AS instrument_tick,
+                trigger.received_at AS source_received_at
             FROM mrz_events AS event
             LEFT JOIN observations AS trigger
               ON trigger.event_id = event.trigger_event_id
@@ -951,7 +953,7 @@ class EdgeRepository:
         last_state = rows[-1]
         confirmed = next((
             pivot for pivot in reversed(current["pivots"])
-            if pivot["type"] in {"HH", "HL", "LH", "LL"}
+            if pivot["type"] in DEVELOPMENT_CATEGORIES
             and pivot["supporting_event_ids"][-1] == last_state["event_key"]
         ), None)
         developments = {
@@ -961,10 +963,18 @@ class EdgeRepository:
             return
         cursor.execute(
             """
-            SELECT available, detector_version, live_after
-            FROM structural_development_alert_release
-            WHERE singleton = TRUE
-            """
+            SELECT release.available, release.detector_version, release.live_after,
+                   (to_jsonb(release)->>'equal_levels_live_after')::timestamptz AS equal_levels_live_after,
+                   to_jsonb(release) ? 'equal_levels_live_after' AS equal_levels_supported,
+                   prefs.structural_development_enabled, prefs.structural_development_enabled_at,
+                   (prefs.alert_scope = 'ALL_SYMBOLS' OR EXISTS (
+                       SELECT 1 FROM saved_symbol_groups g WHERE %s = ANY(g.member_symbols)
+                   )) AS tracked_scope
+            FROM structural_development_alert_release release
+            LEFT JOIN notification_preferences prefs ON prefs.singleton
+            WHERE release.singleton
+            """,
+            (symbol,),
         )
         release = cursor.fetchone()
         for development in developments.values():
@@ -984,6 +994,21 @@ class EdgeRepository:
                 and last_state["occurred_at"] >= release["live_after"]
                 and first_known >= release["live_after"]
             )
+            if development["type"] in EQUAL_DEVELOPMENT_TYPES:
+                if not release or not release["equal_levels_supported"]:
+                    continue
+                # New categories require the independent release boundary and
+                # event-time preference/scope. Baseline and delayed old markets
+                # cannot acquire live eligibility on subsequent publication.
+                boundary = release and release["equal_levels_live_after"]
+                enabled_at = release and release["structural_development_enabled_at"]
+                live_eligible = bool(
+                    live_eligible and boundary and enabled_at
+                    and release["structural_development_enabled"] and release["tracked_scope"]
+                    and last_state["source_received_at"] is not None
+                    and min(last_state["occurred_at"], first_known, last_state["source_received_at"])
+                        >= max(boundary, enabled_at)
+                )
             EdgeRepository._persist_structural_development(
                 cursor, symbol, source_trigger_event_id, current, development, live_eligible,
             )

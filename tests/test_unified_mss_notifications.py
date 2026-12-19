@@ -32,6 +32,7 @@ class XauusdNotificationEvidenceTests(unittest.TestCase):
                                          "3662.385", "3703.3325", "3661.80"], symbol="XAUUSD")
         for row in rows:
             row["version_id"] = row["event_key"]
+            row["publication_no"] = row["sequence"]
         events, _, reasons, _, _ = scan_mss("XAUUSD", "audit-fixture", rows, require_published=True)
         self.assertEqual(reasons, [])
         event, = [event for event in events if event["trigger"]["sequence"] == 26]
@@ -40,6 +41,8 @@ class XauusdNotificationEvidenceTests(unittest.TestCase):
         self.assertEqual((event["broken_pivot"]["classification"], event["broken_pivot"]["sequence"],
                           event["broken_pivot"]["midpoint"]), ("HL", 24, "3662.385"))
         self.assertEqual(event["confirmation"]["sequence"], 25)
+        self.assertEqual(event["invalidation_pivot"]["midpoint"], "3703.3325")
+        self.assertEqual(event["invalidation_pivot"]["confirmation"]["sequence"], 26)
         self.assertEqual(event["provenance"]["basis"], "chronological_projection")
         self.assertIsNone(event["provenance"]["sealed_proof"])
         rows[24]["version_id"] = None
@@ -107,16 +110,16 @@ class UnifiedMssNotificationTests(unittest.TestCase):
     def get_notifications(self):
         return [row for row in self.notifications.inbox()["items"] if row["event_type"] == "MSS"]
 
-    def test_dhr_authorization_accepts_035_but_rejects_an_old_plan_or_future_schema(self):
+    def test_dhr_authorization_accepts_036_but_rejects_an_old_plan_or_future_schema(self):
         with transaction(self.url) as conn, conn.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute("""SELECT EXISTS (SELECT 1 FROM schema_migrations
                                              WHERE version='033_dhr_recovery_capture.sql') AS installed""")
             self.assertTrue(cursor.fetchone()["installed"])
-            self.assertEqual(recovery_schema(cursor), "035_independent_mss_invalidation_notifications.sql")
+            self.assertEqual(recovery_schema(cursor), "036_equal_structural_developments.sql")
             with self.assertRaisesRegex(ValueError, "approval targets another schema"):
                 recovery_schema(cursor, {"schema": "033_dhr_recovery_capture.sql"})
             cursor.execute("SAVEPOINT future_schema")
-            cursor.execute("INSERT INTO schema_migrations(version) VALUES ('036_unsupported_fixture.sql')")
+            cursor.execute("INSERT INTO schema_migrations(version) VALUES ('037_unsupported_fixture.sql')")
             with self.assertRaisesRegex(ValueError, "outside the validated DHR contract"):
                 recovery_schema(cursor)
             cursor.execute("ROLLBACK TO SAVEPOINT future_schema")
@@ -201,7 +204,7 @@ class UnifiedMssNotificationTests(unittest.TestCase):
         self.assertEqual(self.notifications.reconcile_mss_notifications(), [])
 
     def test_forward_invalidation_is_independent_and_restart_safe(self):
-        for index, price in enumerate(BULLISH):
+        for index, price in enumerate((150,130,145,115,140,120)):
             self.block("QAUP", index, price, live=False, seal=False)
         self.enable()
         self.repo.create_saved_group("Tracked", ["QAUP"])
@@ -212,7 +215,11 @@ class UnifiedMssNotificationTests(unittest.TestCase):
         original, = prior["intact_mss"]
         self.assertEqual(original["direction"], "BUY")
         self.assertEqual(prior["invalidation_events"], [])
-        self.block("QAUP", 7, 100, reconcile_migration=True)
+        self.assertEqual(original["invalidation_pivot"]["classification"], "HL")
+        self.block("QAUP", 7, 130, reconcile_migration=True)
+        self.assertFalse(UnifiedMssEvidence(self.ledger).read("QAUP")["invalidation_events"])
+        self.assertFalse(any(row["event_type"] == "MSS_INVALIDATED" for row in self.notifications.inbox()["items"]))
+        self.block("QAUP", 8, 100, reconcile_migration=True)
         current = UnifiedMssEvidence(self.ledger).read("QAUP")
         invalidation, = current["invalidation_events"]
         self.assertEqual(invalidation["mss_id"], original["mss_id"])
@@ -222,6 +229,7 @@ class UnifiedMssNotificationTests(unittest.TestCase):
         self.assertEqual(params["event"][0], "mss-invalidation:" + invalidation["event_id"])
         saved = notification_event(self.ledger, "QAUP", invalidation["event_id"], params["checkpoint"][0])
         self.assertEqual(saved["event"]["mss_id"], original["mss_id"])
+        self.assertEqual(saved["event"]["invalidation_pivot"], original["invalidation_pivot"])
         with transaction(self.url) as conn, conn.cursor() as cursor:
             cursor.execute("""SELECT count(*) FROM web_push_notifications i JOIN web_push_notifications m
                               USING(source_trigger_event_id) WHERE i.event_type='MSS_INVALIDATED'
@@ -240,8 +248,42 @@ class UnifiedMssNotificationTests(unittest.TestCase):
         self.assertEqual(len([row for row in self.notifications.inbox()["items"] if row["event_type"] == "MSS_INVALIDATED"]), 1)
 
 
+    def test_forward_ll_hh_el_eh_invalidation_use_originating_swing(self):
+        cases = [("QAUP", BULLISH, 148, 100, "BUY", "LL"),
+                 ("QACLOSED", BEARISH, 112, 165, "SELL", "HH"),
+                 ("QAEL", (150, 130, 145, 115, 140, 115), 148, 100, "BUY", "EL"),
+                 ("QAEH", (110, 130, 115, 145, 120, 145), 112, 165, "SELL", "EH")]
+        for symbol, series, *_ in cases:
+            for index, price in enumerate(series):
+                self.block(symbol, index, price, live=False, seal=False)
+        self.enable()
+        self.prefs(True)
+        self.assertEqual(self.get_notifications(), [])
+        for symbol, _, trigger, crossing, direction, kind in cases:
+            with self.subTest(symbol=symbol):
+                self.block(symbol, 6, trigger, reconcile_migration=True)
+                original, = UnifiedMssEvidence(self.ledger).read(symbol)["intact_mss"]
+                self.assertEqual(original["direction"], direction)
+                self.assertEqual(original["invalidation_pivot"]["classification"], kind)
+                self.block(symbol, 7, crossing, reconcile_migration=True)
+                evaluation = UnifiedMssEvidence(self.ledger).read(symbol)
+                invalidation, = evaluation["invalidation_events"]
+                self.assertEqual(invalidation["mss_id"], original["mss_id"])
+                self.assertEqual(invalidation["invalidation_pivot"], original["invalidation_pivot"])
+                item, = [row for row in self.notifications.inbox()["items"]
+                         if row["event_type"] == "MSS_INVALIDATED" and row["symbol"] == symbol]
+                params = parse_qs(urlsplit(item["destination"]).query)
+                self.assertEqual(params["event"], ["mss-invalidation:" + invalidation["event_id"]])
+                saved = notification_event(self.ledger, symbol, invalidation["event_id"], params["checkpoint"][0])
+                self.assertEqual(saved["event"]["invalidation_pivot"]["classification"], kind)
+                self.assertEqual(saved["event"]["event_id"], invalidation["event_id"])
+        self.assertIsNone(self.ledger.publish_next())
+        self.assertEqual(self.notifications.reconcile_mss_notifications(), [])
+        self.assertEqual(len([row for row in self.notifications.inbox()["items"]
+                              if row["event_type"] == "MSS_INVALIDATED"]), len(cases))
+
     def test_invalidation_cutover_suppresses_pre_release_and_restart_recovery(self):
-        for index, price in enumerate(BULLISH):
+        for index, price in enumerate((150,130,145,115,140,120)):
             self.block("QAUP", index, price, live=False, seal=False)
         self.enable()
         self.prefs(True)

@@ -131,3 +131,39 @@ Local inspection: `http://127.0.0.1:18951/mrz/watchlists?group=all&window=20D` a
 Candidate is the isolated local branch `development/unified-mss-lifecycle` based on the deployed schema 034 revision. The final candidate commit and verification checksums are recorded in the private acceptance evidence directory `/Users/tonywong/Documents/ChatGPT/edge 2.0/recovery-evidence/unified-mss-redesign-20261218/`. No source was pushed. Production remains on its separately deployed schema 034 release. A future authorized deployment must verify a fresh backup/restore, preserve live webhook custody, apply schema 035 and establish its prospective cutoff, pin app/publisher artifacts, prove existing ingress and CEL operation, and validate real push receipt. Rollback must use the established rehearsed database rollback preserving observations received after the fence. An old release must not be paired with a changed schema or newly created outbox payload without explicit compatibility verification.
 
 **Final verdict: local implementation and integrated evidence validation GO. Production release NO-GO pending TradingView runtime acceptance, separate deployment authorization and real prospective device delivery acceptance.**
+
+
+## Operator interface acceptance refinements — 18 December 2026
+
+The isolated candidate on port 18951 was refined after operator review. The original candidate commit remains `1e0739f602c0215d4923bffec73de15ec853edff`; this presentation refinement is pending local acceptance in its working tree. No backend, schema, canonical calculations, CEL records, notification code or EDGEZM contract changed.
+
+### Root cause and implementation
+
+The Migration Path iterated all qualifying break geometries but produced the callout and exact broken-reference price only inside the selected-event code path (`selectedVisible && overlay.trigger` and the selected-only broken pivot label). Fit MSS History included the relevant canonical states, but could not reveal labels that had never been generated. The invalidation diamond also drew directly over the canonical migration midpoint.
+
+`app/static/migration-path.js` now places a two-line callout per visible MSS lifecycle, before ordinary pivot/state labels. It reserves each box, avoids canonical markers and other callouts, and uses collision-aware candidate positions and a compact selectable overflow list only when the viewport cannot fit every annotation. Each original triggering leg appears once. An invalidated leg is muted in its original direction; the amber reference sits at the broken LH/HL price and stops exactly at the invalidating migration time. The amber callout and line select the original invalidation event, and the endpoint uses a small cap only when the actual endpoint is visible. Fit preserves the relevant chronological states and adds space around the price bounds. No invalidation diamond is drawn over the migration midpoint. Existing pan, zoom, mode and dock/undock interactions remain available.
+
+Group Radar, Symbol Workspace, Migration Path, drawers and legacy opportunity presentation now use Active MSS terminology. Tracker summaries, group/member badges and drawer controls omit zero-count MSS categories. Verified all-zero activity hides the MSS subsection; unavailable/reconciliation-limited evidence retains a distinct presentation. The other tracker categories and their counts are unchanged. The summary grid preserves its regular two-by-two layout when the MSS subsection is hidden.
+
+The local V1.5.0 Pine source uses the amber horizontal reference, muted triggering leg, and combined directional invalidation caption and optional broken-reference price at the reference endpoint. The drawing budget was adjusted for the combined label. EDGEZM v4 and earlier payload readers, eligibility, validity intervals and proof checks are unchanged. Updated Pine checksum `e9a566a4a2f2469116a747ea2ee2b8d05c0e93ac558863dfea590ebbec1b2abf`. TradingView compile and visual testing remain pending, and the accepted V1.4.5 original remains unchanged.
+
+### Validation
+
+- Focused JavaScript regression suite: 45/45 passed, including legacy exports, v4 lifecycle payloads, notification links, chart navigation, reference geometry, synthetic simultaneous/overlapping callouts and verified-zero/unavailable presentation cases.
+- Actual desktop (1440×1000) and iPhone-sized (390×844) browser tests confirmed both XAUUSD labels after Fit MSS History with no MSS selected, actual click on the amber invalidation callout, preservation of both labels when selected, All/Active/Selected/Off modes, Maximize/Restore, and desktop Dock/Undock with selected evidence and mode retained. The browser test found no uncaught exceptions.
+- Genuine ETHUSDT simultaneously active bullish and bearish references remained visible in Active MSS only mode. The synthetic layout test verified four distinct overlapping-reference callouts, including two invalidations sharing one migration, without overlapping boxes or marker occlusion.
+- All three tracker windows were exercised in the actual browser. 24H and 5D global summary show BUY 1 and SELL INV 1; XAUUSD shows SELL INV 1. 20D global summary shows BUY 2, SELL 2, BUY INV 1 and SELL INV 1; XAUUSD shows BUY 1 and SELL INV 1. All three member readouts remain Bullish 1, Ascending. All tested drawers omit zero-count controls and retain the exact invalidation link.
+- XAUUSD #21 Bullish MSS at broken LH 3628.4975 and #26 Bearish MSS invalidated at broken HL 3662.385 both are readable simultaneously. The amber reference is at 3662.385 through #27 (3703.3325), and the selected evidence retains both exact prices and the original lifecycle identity.
+
+Screenshots and regression logs are in `/Users/tonywong/Documents/ChatGPT/edge 2.0/recovery-evidence/mss-interface-acceptance-20261218/`. The local preview is `http://127.0.0.1:18951/mrz/watchlists?group=all&window=20D` and `http://127.0.0.1:18951/mrz/symbols?symbol=XAUUSD&tab=map`. A highly dense viewport can use the selectable overflow list for labels that cannot fit legibly. Actual Pine runtime and physical notification acceptance remain separate pending conditions from the integrated redesign.
+
+**Operator interface acceptance verdict: GO for local visual review. TradingView runtime acceptance remains pending. No production deployment authorized or performed.**
+
+
+## Originating pivot correction
+
+The subsequent operator-approved correction supersedes the earlier broken-pivot invalidation projection and XAUUSD acceptance result. See [MSS originating invalidation anchor correction](MSS_ORIGINATING_INVALIDATION_ANCHOR_CORRECTION.md) for the exact corrected readout, full-universe reconciliation, STDEV overlay defaults, EDGEZM v5 and local acceptance evidence.
+
+The subsequent [originating swing eligibility refinement (V1.5.5)](MSS_ORIGINATING_SWING_ELIGIBILITY_V1_5_5.md) expands the confirmed originating anchor to HL/LL and LH/HH while retaining the original MSS qualification and independently replayed lifecycle. Its frozen universe reconciliation supersedes the earlier validity totals.
+
+The subsequent [equal-swing eligibility and timeline refinement (V1.5.6)](MSS_EQUAL_SWING_ELIGIBILITY_V1_5_6.md) includes EL and EH originating references, the final SPXUSDT #11 validity reconciliation, and dedicated confirmed equal-pivot timeline filters. Its frozen reconciliation supersedes the earlier validity totals.

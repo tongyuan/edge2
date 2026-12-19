@@ -365,7 +365,9 @@ class Dhr033Integration(unittest.TestCase):
         ))
         self.assertFalse(prefs["stdev_enabled"])
         prospective_block("DHRFUTURE", 6, 112, live=True)
-        self.assertEqual(len(inbox.reconcile_mss_notifications()), 1)
+        # Schema 034+ records prospective MSS eligibility transactionally
+        # during the forward publication; the legacy sweep must stay idle.
+        self.assertEqual(inbox.reconcile_mss_notifications(), [])
         matches = [row for row in inbox.inbox()["items"] if row["event_type"] == "MSS"]
         self.assertEqual([row["symbol"] for row in matches], ["DHRFUTURE"])
         for instrument, expected in lifecycle.items():

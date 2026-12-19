@@ -106,6 +106,20 @@ test("structure contributors use the exact authoritative category and group memb
   assert.equal(radar.breadthCoverage(stats), "1 with development · 1 no development · 1 insufficient history · 2 unavailable");
 });
 
+test("equal-level breadth contributors and member filters use dedicated neutral categories", () => {
+  const high = { symbol: "QAEH", development: { category: "EH" }, counts: {} };
+  const low = { symbol: "QAEL", development: { category: "EL" }, counts: {} };
+  const data = { summary: { contributors: { EH: ["high"], EL: ["low"] } },
+    groups: { 1: { contributors: { EH: ["high"], EL: ["low"] } }, 2: { contributors: { EH: ["high"], EL: [] } } },
+    members: { high, low } };
+  assert.deepEqual(radar.breadthRows(data, "EH"), [high]);
+  assert.deepEqual(radar.breadthRows(data, "EL", 1), [low]);
+  assert.deepEqual(radar.breadthRows(data, "EL", 2), []);
+  assert.deepEqual(radar.orderedMembers([high,low], "EH", "symbol"), [high]);
+  assert.deepEqual(radar.orderedMembers([high,low], "EL", "symbol"), [low]);
+  assert.deepEqual(radar.orderedMembers([high,low], "BUY", "symbol"), []);
+});
+
 test("member filters and sorts use authoritative period, opportunity and location facts", () => {
   const members = [
     { symbol: "AMD", location: "shallow_premium", migration_structure: "ascending", opportunity: "SELL",
@@ -180,4 +194,12 @@ test("group search combines partial names and exact saved member symbols in exis
   assert.deepEqual(search("nvda", [watchlists[2], watchlists[0]]), [2]);
   assert.deepEqual(search("missing"), []);
   assert.deepEqual(search(" "), [3, 1, 2, 4]);
+});
+
+test("MSS tracker distinguishes a qualifying zero from unavailable data regardless of unresolved anchor coverage", () => {
+  assert.equal(radar.mssTrackerDisplay(0, false), "zero");
+  assert.equal(radar.mssTrackerDisplay(0, true), "zero");
+  assert.equal(radar.mssTrackerDisplay(null, false), "unavailable");
+  assert.equal(radar.mssTrackerDisplay(1, false), "activity");
+  assert.equal(radar.mssTrackerDisplay(1, true), "activity");
 });

@@ -93,6 +93,37 @@ test("the timeline preserves original Near Miss evidence and distinguishes pivot
   assert.equal(investigation.filtered(result.rows, "key").length, result.rows.length - 1);
 });
 
+test("confirmed equal pivots are dedicated neutral timeline events, deduplicated and exactly resolvable", () => {
+  const equalHigh = { development_id: "eh", type: "EH", maturity: "confirmed",
+    pivot_event_key: "older", midpoint: "143.0000001", event_time: timestamp,
+    confirmation_event_key: "selected", confirmation_occurred_at: "2026-11-05T00:01:00Z",
+    confirmation_time: "2026-11-05T00:02:00Z", verification: "verified_inputs" };
+  const equalLow = { ...equalHigh, development_id: "el", type: "EL",
+    pivot_event_key: "different-event", midpoint: "144.000", verification: "partial" };
+  const developing = { ...equalLow, development_id: "developing", maturity: "developing" };
+  const model = investigation.create({ ...detail, structural_intelligence: {
+    pivots: [equalHigh, equalLow, developing], latest_development: equalLow,
+  } }, { states: [older, selected, identical] });
+  for (const [kind, pivot] of [["EH", equalHigh], ["EL", equalLow]]) {
+    const events = investigation.filtered(model.rows, kind);
+    assert.equal(events.length, 1);
+    const row = events[0];
+    assert.equal(row.canonical_event_id, pivot.development_id);
+    assert.equal(row.price, pivot.midpoint);
+    assert.equal(row.confirmation_at, pivot.confirmation_occurred_at);
+    assert.equal(row.known_at, pivot.confirmation_time);
+    assert.equal(row.stateKey, pivot.pivot_event_key);
+    assert.equal(row.direction, undefined);
+    assert.ok(investigation.filtered(model.rows, "all").includes(row));
+    assert.ok(investigation.filtered(model.rows, "key").includes(row));
+    assert.equal(investigation.resolve(model, {development: pivot.development_id}), row);
+    assert.equal(investigation.resolve(model, {event: pivot.development_id, kind: "STRUCTURAL_"+kind+"_CONFIRMED"}), row);
+  }
+  assert.equal(investigation.resolve(model, {development: "developing"}).category, "pivot");
+  assert.equal(investigation.pivotProvenance(investigation.filtered(model.rows,"EH")[0]), "Verified canonical inputs");
+  assert.equal(investigation.pivotProvenance(investigation.filtered(model.rows,"EL")[0]), "Partial canonical evidence");
+});
+
 test("only lifecycle formations with an exact visible MSS are folded into that event", () => {
   const formed = { action: "formed", checkpoint: event.checkpoint, migration_evidence: trigger };
   const refreshed = { ...formed, action: "refreshed", checkpoint: "seal:31" };

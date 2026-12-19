@@ -556,7 +556,7 @@
 
   function humanStructuralDevelopment(development) {
     if (!development) return "No qualifying development";
-    const names = { HH: "Higher high", HL: "Higher low", LH: "Lower high", LL: "Lower low" };
+    const names = { HH: "Higher high", HL: "Higher low", LH: "Lower high", LL: "Lower low", EH: "Equal high", EL: "Equal low" };
     const maturity = development.maturity === "developing" ? "developing" : "confirmed";
     return `${names[development.type] || development.type} · ${maturity}`;
   }
@@ -582,7 +582,7 @@
     } else range.textContent = detail ? "No active MRZ" : "Unavailable";
     const coverage = opportunity?.coverage?.status;
     let currentOpportunity = element("span", "radar3-badges");
-    if (opportunity?.intact_counts && coverage === "available") {
+    if (opportunity?.intact_counts && ["available", "reconciliation_required"].includes(coverage)) {
       for (const direction of ["BUY", "SELL"]) {
         const count = opportunity.intact_counts[direction];
         if (!count) continue;
@@ -590,11 +590,12 @@
           `${direction === "BUY" ? "Bullish" : "Bearish"} ${count}`);
         currentOpportunity.append(badge);
       }
-      if (!currentOpportunity.childNodes.length) currentOpportunity.textContent = "No intact MSS";
+      if (coverage === "reconciliation_required") currentOpportunity.append(element("span", "symbol-data-badge", "Requires reconciliation"));
+      else if (!currentOpportunity.childNodes.length) currentOpportunity.textContent = "No active MSS";
     } else if (["reconciliation", "reconciliation_required"].includes(coverage)) {
       currentOpportunity.textContent = "Requires reconciliation";
     } else if (["available", "no_mrz_history", "verified_inactive"].includes(coverage)) {
-      currentOpportunity.textContent = "No intact MSS";
+      currentOpportunity.textContent = "No active MSS";
     } else currentOpportunity.textContent = "Unavailable";
     const name = element("span", "", symbol);
     const displayName = detail?.instrument_name || profile?.instrument_name || profile?.display_name || profile?.name;
@@ -607,7 +608,7 @@
       return group;
     }));
     populate("#symbolOverviewRows", [["Instrument", name], ["IPDA Location", locationValue],
-      ["Active MRZ", range], ["Intact MSS", currentOpportunity]]);
+      ["Active MRZ", range], ["Active MSS", currentOpportunity]]);
     const sequence = element("span", "symbol-sequence");
     const entries = intelligence.recent_sequence_details?.length ? intelligence.recent_sequence_details
       : (intelligence.recent_sequence || []).map((type) => ({ type }));
@@ -908,11 +909,12 @@
           onError: (error) => { status.hidden = false; status.textContent = error.message; } } : null,
         restoreMigrationViewport: context.has("migration_start") && Number(context.get("migration_size")) > 0,
         initialViewport: minimum > 0 && maximum > minimum ? { minimum, maximum } : null,
-        initialStdev: { enabled: context.get("map_stdev") === "1",
+        initialStdev: { enabled: context.get("map_stdev") !== "0",
           timeframe: ["any", "D", "W", "both"].includes(timeframe) ? timeframe : "any",
           depth: [1, 2, 3, 4].includes(depth) ? depth : 1 },
         initialRangeDays: range === null ? (context.has("event") ? 0 : 90) : Number(range),
-        onRangeChange: (days) => ui.visit(ui.updatePath(ui.currentPath(), { map_range: days }), { replace: true }),
+        onRangeChange: (days, stdev) => ui.visit(ui.updatePath(ui.currentPath(), {map_range: days,
+          ...(stdev ? {map_stdev: stdev.enabled ? "1" : "0", map_stdev_timeframe: stdev.timeframe, map_stdev_depth: stdev.depth} : {})}), { replace: true }),
         investigation: {
           load,
           render(frame, select, refreshing) {

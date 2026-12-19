@@ -36,6 +36,7 @@ def fixture_event(row, reference, direction, n):
         "direction": direction, "occurred_at": row["occurred_at"].isoformat(),
         "trigger": {"native_key": row["event_key"]},
         "broken_pivot": {"midpoint": str(reference), "tick": ".01"},
+        "invalidation_pivot": {"midpoint": str(reference), "classification": "HL" if direction == "BUY" else "LH"},
     }
 
 
@@ -180,13 +181,18 @@ class UnifiedMssTests(TestCase):
         rows = migration_rows([110, 100, 120, 105, 115, 100, 108, 99, 120, 105, 122, 98])
         before_fresh = project_instrument("FIX", "instrument", rows[:8])
         self.assertEqual([e["trigger"]["sequence"] for e in before_fresh["mss_history"]], [6])
-        self.assertEqual(sum(before_fresh["intact_counts"].values()), 0)
+        self.assertEqual(sum(before_fresh["intact_counts"].values()), 1)
+        self.assertEqual(before_fresh["mss_history"][0]["invalidation_pivot"]["midpoint"], "115")
         all_rows = project_instrument("FIX", "instrument", rows)
         bearish = [e for e in all_rows["mss_history"] if e["direction"] == "SELL"]
         self.assertEqual([e["trigger"]["sequence"] for e in bearish], [6, 12])
         self.assertEqual(bearish[0]["broken_pivot"]["midpoint"], bearish[1]["broken_pivot"]["midpoint"])
         self.assertNotEqual(bearish[0]["broken_pivot"]["trigger_origin"], bearish[1]["broken_pivot"]["trigger_origin"])
-        self.assertEqual(all_rows["intact_mss"][-1]["occurred_at"], rows[11]["occurred_at"].isoformat())
+        self.assertEqual(bearish[0]["invalidation"]["trigger"]["sequence"], 9)
+        self.assertEqual(bearish[1]["occurred_at"], rows[11]["occurred_at"].isoformat())
+        self.assertEqual(bearish[1]["validity"], "INTACT")
+        self.assertEqual(bearish[1]["invalidation_pivot"]["classification"], "HH")
+        self.assertEqual(bearish[1]["invalidation_pivot"]["midpoint"], "122")
 
     def test_live_sealed_gate_rejects_a_recross_without_importing_historical_consumption(self):
         rows = migration_rows([110, 100, 120, 105, 115, 100, 108, 99])
@@ -211,7 +217,7 @@ class UnifiedMssTests(TestCase):
         history, active = replay_opportunities(rows, events)
         self.assertIsNone(active)
         self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["closure"]["invalidated_mss_ids"], ["mss-1", "mss-2"])
+        self.assertCountEqual(history[0]["closure"]["invalidated_mss_ids"], ["mss-1", "mss-2"])
         for direction, reason in [("SELL", "structural_invalidation"), ("BUY", "opposing_mss")]:
             # The same-direction combination deliberately tests reducer ordering in isolation.
             fresh = fixture_event(rows[3], 142 if direction == "SELL" else 139, direction, 3)

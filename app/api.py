@@ -1132,10 +1132,12 @@ def create_app(
             title = ("Bullish" if event["direction"] == "BUY" else "Bearish") + " MSS" + (" Invalidated" if invalidated else "")
             pivot = event["broken_pivot"]
             trigger = event["trigger"]
+            anchor = event.get("invalidation_pivot")
+            reference = (f" · Invalidation {anchor['classification']} #{anchor['sequence']}: {anchor['midpoint']}" if anchor else "")
             events.append({
                 "id": identity, "symbol": event["symbol"], "event_type": event["event_type"],
                 "event_name": title, "occurred_at": event["occurred_at"],
-                "body": f"Broken {pivot['classification']}: {pivot['midpoint']} · Migration #{trigger.get('sequence')} at {trigger.get('midpoint')}",
+                "body": f"Broken {pivot['classification']}: {pivot['midpoint']}{reference} · Migration #{trigger.get('sequence')} at {trigger.get('midpoint')}",
                 "destination": "/mrz/symbols?" + urlencode({
                     "symbol": event["symbol"], "tab": "map", "checkpoint": checkpoint,
                     "event": identity, "event_kind": event["event_type"], "instrument_id": event["canonical_instrument_id"],

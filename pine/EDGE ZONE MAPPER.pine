@@ -1,8 +1,8 @@
 //@version=6
-indicator("EDGE Zone Mapper V1.5.0", shorttitle="EDGE ZM", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+indicator("EDGE Zone Mapper V1.5.6", shorttitle="EDGE ZM", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
 
 // EDGE is the intelligence engine. Pine renders its exported evidence only.
-// EDGEZM v1/v2/v3/v4; canonical MSS evidence; absolute timestamps; no price-derived pivots.
+// EDGEZM v1/v2/v3/v4/v5; canonical MSS evidence; absolute timestamps; no price-derived pivots.
 
 string GD = "01 — EDGE Mapping"
 bool enableFull = input.bool(true, "Enable Copy Mapping", group=GD, tooltip="Off removes FULL drawings and skips parsing this input. Stored text is retained.")
@@ -21,6 +21,7 @@ bool showStructure = input.bool(true, "Structural labels (HH / HL / LH / LL)", g
 bool showInitial = input.bool(false, "Initial HIGH / LOW", group=GV)
 bool showDeveloping = input.bool(false, "Developing pivots", group=GV)
 bool showMSS = input.bool(true, "Show MSS (FULL)", group=GV, tooltip="Hide FULL MSS labels, trigger connections and reference lines. An enabled SELECTED MSS remains independently visible.")
+bool showInvalidationLines = input.bool(true, "Show invalidation lines", group=GV, tooltip="EDGEZM v5 only. Show the originating confirmed swing low (HL/LL/EL) or swing high (LH/HH/EH) reference: directional dashed line while active; finite amber solid line and endpoint tick after the exported invalidating MRZ migration. Does not affect MSS labels, triggering legs, legacy references, or evidence validation.")
 bool showPath = input.bool(true, "Show selected MSS migration path", group=GV, tooltip="Connects only the authoritative ordered S (v2) or Q (v3) sequence of a selected MSS. No inferred FULL path is drawn.")
 string refMode = input.string("Latest or selected MSS", "Legacy v2 reference lines", options=["Off", "Latest or selected MSS", "All MSS"], group=GV, tooltip="Legacy payloads only. V3 FULL references end at the break; selected V3 references extend right.")
 bool showBrokenPrice = input.bool(true, "Broken pivot price label", group=GV)
@@ -155,6 +156,9 @@ type MssLifecycle
     string invalidationId
     int invalidatedAt
     float invalidatingPrice
+    string anchorKey
+    string anchorClass
+    string confirmationKey
 
 type Payload
     bool present
@@ -229,6 +233,15 @@ f_count(string s, string fieldName) =>
     f_require(str.match(s, "^[0-9]+$") == s, "Invalid " + fieldName)
     float n = str.tonumber(s)
     f_require(not na(n) and n >= 0 and n <= 40960, "Invalid " + fieldName)
+    int(n)
+
+// Lifecycle duration is elapsed seconds, not a record count.
+// The wire value must be a non-negative integer representable exactly by the
+// producer's JavaScript numeric format. Do not apply the record-count limit.
+f_duration(string s) =>
+    f_require(str.match(s, "^[0-9]+$") == s, "Invalid lifecycle duration")
+    float n = str.tonumber(s)
+    f_require(not na(n) and n >= 0 and n <= 9007199254740991, "Invalid lifecycle duration")
     int(n)
 
 f_number(string s, string fieldName, bool nullable) =>
@@ -606,8 +619,8 @@ f_parse(string raw, string expected) =>
         f_require(array.size(h) >= 2, "Incomplete header.")
         f_require(array.get(h, 0) == "EDGEZM", "Wrong export magic.")
         string ver = array.get(h, 1)
-        f_require(ver == "1" or ver == "2" or ver == "3" or ver == "4", "Unsupported schema version. Use EDGEZM v1/v2/v3/v4.")
-        p.schema := ver == "1" ? 1 : ver == "2" ? 2 : ver == "3" ? 3 : 4
+        f_require(ver == "1" or ver == "2" or ver == "3" or ver == "4" or ver == "5", "Unsupported schema version. Use EDGEZM v1/v2/v3/v4/v5.")
+        p.schema := ver == "1" ? 1 : ver == "2" ? 2 : ver == "3" ? 3 : ver == "4" ? 4 : 5
         f_require(array.size(h) == (p.schema == 1 ? 12 : p.schema == 2 ? 18 : p.schema == 3 ? 22 : 24), "Wrong header field count.")
         p.mode := array.get(h, 2)
         p.symbol := array.get(h, 3)
@@ -618,7 +631,7 @@ f_parse(string raw, string expected) =>
         p.coverage := array.get(h, 11)
         f_require(p.mode == expected, "Paste " + p.mode + " into its matching input.")
         f_require(p.symbol != "~", "Missing EDGE symbol.")
-        f_require(expected == "FULL" ? (p.evidenceScope == "latest" or (p.schema == 4 and p.evidenceScope == "checkpoint")) : f_scope(p.evidenceScope), "Invalid envelope scope.")
+        f_require(expected == "FULL" ? (p.evidenceScope == "latest" or (p.schema >= 4 and p.evidenceScope == "checkpoint")) : f_scope(p.evidenceScope), "Invalid envelope scope.")
         f_require(p.evidenceScope != "checkpoint" or p.checkpoint != "~", "Missing envelope checkpoint.")
         int nativeCutoff = f_time(array.get(h, 8), "native cutoff", true)
         int exportAt = f_time(array.get(h, 9), "export timestamp", false)
@@ -643,7 +656,7 @@ f_parse(string raw, string expected) =>
             nq := f_count(array.get(h, 19), "Q count")
             ne := f_count(array.get(h, 20), "E count")
             nm := f_count(array.get(h, 21), "M proof count")
-        if p.schema == 4
+        if p.schema >= 4
             nl := f_count(array.get(h, 22), "L count")
             p.invalidationFocus := array.get(h, 23)
         [isAlt, isManual] = f_ticker(p.symbol, p.qualifiedTicker)
@@ -711,7 +724,7 @@ f_parse(string raw, string expected) =>
                     map.put(p.eIndex, uid, array.size(p.links))
                     array.push(p.links, ProofLink.new(uid, mid, array.get(a, 3), f_micros(array.get(a, 4), "E recorded timestamp"), row))
                 else if tag == "L"
-                    f_require(p.schema == 4 and phase <= 7 and array.size(a) == 12, "Unexpected/incomplete L record.")
+                    f_require(p.schema >= 4 and phase <= 7 and array.size(a) == (p.schema == 5 ? 15 : 12), "Unexpected/incomplete L record.")
                     phase := 7
                     string uid = array.get(a, 1)
                     string status = array.get(a, 2)
@@ -719,17 +732,44 @@ f_parse(string raw, string expected) =>
                     f_require(map.contains(p.uIndex, uid) and not map.contains(p.lifecycle, uid), "Invalid lifecycle identity.")
                     f_require(status == "INTACT" or status == "INVALIDATED" or status == "UNRESOLVED", "Invalid MSS lifecycle state.")
                     if array.get(a, 3) != "~"
-                        f_count(array.get(a, 3), "lifecycle duration")
+                        f_duration(array.get(a, 3))
                     int invalidatedAt = na
                     float invalidatingPrice = na
+                    UnifiedMss original = array.get(p.unified, map.get(p.uIndex, uid))
+                    CanonicalState broken = f_cState(p, original.broken)
+                    string thresholdText = broken.midText
+                    string anchorKey = "~"
+                    string anchorClass = "~"
+                    string confirmationKey = "~"
+                    if p.schema == 5
+                        anchorKey := array.get(a, 12)
+                        anchorClass := array.get(a, 13)
+                        confirmationKey := array.get(a, 14)
+                        if anchorKey == "~" and anchorClass == "~" and confirmationKey == "~"
+                            f_require(status == "UNRESOLVED", "Missing originating invalidation pivot.")
+                        else
+                            CanonicalSequence q = f_qSequence(p, uid)
+                            int anchorPos = array.indexof(q.states, anchorKey)
+                            int confirmationPos = array.indexof(q.states, confirmationKey)
+                            int brokenPos = array.indexof(q.states, original.broken)
+                            int triggerPos = array.indexof(q.states, original.trigger)
+                            f_require(brokenPos >= 0 and anchorPos > brokenPos and confirmationPos == anchorPos + 1 and confirmationPos <= triggerPos and (original.direction == "bullish" ? (anchorClass == "HL" or anchorClass == "LL" or anchorClass == "EL") : (anchorClass == "LH" or anchorClass == "HH" or anchorClass == "EH")), "Invalid originating pivot lineage.")
+                            CanonicalState anchor = f_cState(p, anchorKey)
+                            CanonicalState confirmationState = f_cState(p, confirmationKey)
+                            CanonicalState beforeAnchor = f_cState(p, array.get(q.states, anchorPos - 1))
+                            int incoming = f_decimalCmp(anchor.midText, beforeAnchor.midText)
+                            int outgoing = f_decimalCmp(confirmationState.midText, anchor.midText)
+                            f_require(original.direction == "bullish" ? incoming < 0 and outgoing > 0 : incoming > 0 and outgoing < 0, "Originating pivot is not confirmed.")
+                            thresholdText := anchor.midText
                     if status == "INVALIDATED"
-                        UnifiedMss original = array.get(p.unified, map.get(p.uIndex, uid))
-                        CanonicalState broken = f_cState(p, original.broken)
                         f_require(str.startswith(iid, "mss-invalidation:") and str.startswith(array.get(a, 5), p.symbol + ":") and array.get(a, 6) != "~" and array.get(a, 7) != "~", "Missing invalidation identity.")
                         invalidatedAt := f_time(array.get(a, 8), "invalidation occurrence", false)
                         f_require(f_micros(array.get(a, 8), "invalidation occurrence") > original.micros, "Invalidation must follow original MSS.")
-                        int comparison = f_decimalCmp(array.get(a, 9), broken.midText)
-                        f_require(original.direction == "bullish" ? comparison < 0 : comparison > 0, "Invalidation reference mismatch.")
+                        int comparison = f_decimalCmp(array.get(a, 9), thresholdText)
+                        // Both V5 originating-swing and legacy V4 broken-pivot
+                        // invalidation require a strict crossing. Equality is a retest.
+                        bool referenceCrossed = original.direction == "bullish" ? comparison < 0 : comparison > 0
+                        f_require(referenceCrossed, "Invalidation reference mismatch: strict crossing required; equality is not invalidation.")
                         invalidatingPrice := str.tonumber(array.get(a, 9))
                         f_require(not na(invalidatingPrice), "Invalid invalidating migration midpoint.")
                         int publication = f_count(array.get(a, 10), "invalidation publication")
@@ -745,7 +785,7 @@ f_parse(string raw, string expected) =>
                     for priorId in map.keys(p.lifecycle)
                         MssLifecycle prior = map.get(p.lifecycle, priorId)
                         f_require(iid == "~" or iid != prior.invalidationId, "Duplicate invalidation identity.")
-                    map.put(p.lifecycle, uid, MssLifecycle.new(status, iid, invalidatedAt, invalidatingPrice))
+                    map.put(p.lifecycle, uid, MssLifecycle.new(status, iid, invalidatedAt, invalidatingPrice, anchorKey, anchorClass, confirmationKey))
                 else if tag == "S"
                     f_require(p.schema == 2 and phase <= 2 and not hasS and array.size(a) >= 3, "Duplicate or incomplete S record.")
                     phase := 3
@@ -766,7 +806,7 @@ f_parse(string raw, string expected) =>
         if p.schema >= 3
             f_require(array.size(p.states) == nc and array.size(p.unified) == nu and array.size(p.sequences) == nq and array.size(p.links) == ne, "V3 record totals disagree with header.")
             f_validateV3(p, nu)
-            if p.schema == 4
+            if p.schema >= 4
                 f_require(map.size(p.lifecycle) == nl and nl == nu, "V4 lifecycle record totals disagree with header.")
                 if p.invalidationFocus != "~"
                     f_require(map.contains(p.lifecycle, p.focus), "Missing selected invalidation.")
@@ -1065,14 +1105,23 @@ f_unifiedProjectionGap(UnifiedDrawing d, Payload base) =>
             break
     gapFound
 
+// Share the v5 originating-reference gate between preflight and rendering.
+// Unresolved or legacy evidence must never produce an inferred validity line.
+f_originReferenceVisible(Payload p, MssLifecycle lifecycle) =>
+    showInvalidationLines and p.schema == 5 and lifecycle.anchorKey != "~" and (lifecycle.status == "INTACT" or lifecycle.status == "INVALIDATED")
+
 f_unifiedBudget(UnifiedDrawing d) =>
     CanonicalSequence q = f_qSequence(d.source, d.item.id)
-    // Trigger + reference. The selected Q path adds earlier edges only.
+    // Trigger + broken reference. The selected Q path adds earlier edges only.
     int lines = 2 + (d.focused and showPath ? array.size(q.states) - 2 : 0)
-    int labels = 1 + (showBrokenPrice ? 1 : 0)
-    if d.source.schema == 4 and map.contains(d.source.lifecycle, d.item.id)
+    bool invalidated = false
+    if d.source.schema >= 4 and map.contains(d.source.lifecycle, d.item.id)
         MssLifecycle lifecycle = map.get(d.source.lifecycle, d.item.id)
-        labels += lifecycle.status == "INVALIDATED" ? 1 : 0
+        invalidated := lifecycle.status == "INVALIDATED"
+        if f_originReferenceVisible(d.source, lifecycle)
+            // A genuine invalidation uses an extra short vertical endpoint tick.
+            lines += invalidated ? 2 : 1
+    int labels = 1 + (showBrokenPrice and not invalidated and d.source.schema < 5 ? 1 : 0)
     [lines, labels]
 
 // Display-only anchor. FULL remains authoritative for the visible zones.
@@ -1099,10 +1148,10 @@ f_drawUnified(UnifiedDrawing d, Payload base) =>
     bool bullish = u.direction == "bullish"
     color col = bullish ? bullColor : bearColor
     string caption = bullish ? "Bullish MSS" : "Bearish MSS"
-    bool lifecycleAvailable = p.schema == 4 and map.contains(p.lifecycle, u.id)
-    MssLifecycle lifecycle = lifecycleAvailable ? map.get(p.lifecycle, u.id) : MssLifecycle.new("UNRESOLVED", "~", na, na)
+    bool lifecycleAvailable = p.schema >= 4 and map.contains(p.lifecycle, u.id)
+    MssLifecycle lifecycle = lifecycleAvailable ? map.get(p.lifecycle, u.id) : MssLifecycle.new("UNRESOLVED", "~", na, na, "~", "~", "~")
     if lifecycleAvailable
-        caption += lifecycle.status == "INVALIDATED" ? " · Invalidated" : lifecycle.status == "UNRESOLVED" ? " · Unresolved" : ""
+        caption += lifecycle.status == "INVALIDATED" and p.schema < 5 ? " Invalidated" : lifecycle.status == "UNRESOLVED" ? " · Unresolved" : ""
         col := lifecycle.status == "INTACT" ? col : color.new(col, 55)
     // Draw ONLY adjacent Q edges before the explicit trigger. The solid
     // predecessor-to-trigger edge is drawn exactly once below.
@@ -1117,15 +1166,38 @@ f_drawUnified(UnifiedDrawing d, Payload base) =>
     line.new(prev.occurred, prev.mid, t.occurred, t.mid, xloc=xloc.bar_time, color=col, width=2, style=line.style_solid)
     int right = lifecycleAvailable and lifecycle.status == "INVALIDATED" ? lifecycle.invalidatedAt : d.focused ? math.max(time, broken.occurred + 1) : math.max(t.occurred, broken.occurred + 1)
     bool extendReference = lifecycleAvailable ? lifecycle.status == "INTACT" : d.focused
-    line.new(broken.occurred, broken.mid, right, broken.mid, xloc=xloc.bar_time, extend=extendReference ? extend.right : extend.none, color=col, width=1, style=line.style_dashed)
-    if lifecycleAvailable and lifecycle.status == "INVALIDATED"
-        label.new(lifecycle.invalidatedAt, lifecycle.invalidatingPrice, "MSS Invalidated", xloc=xloc.bar_time, style=label.style_diamond, color=#e6aa40, textcolor=#101820, size=size.tiny, tooltip=lifecycle.invalidationId)
+    bool invalidated = lifecycleAvailable and lifecycle.status == "INVALIDATED"
+    color referenceColor = invalidated ? #ffc45c : col
+    if p.schema == 5
+        // Trigger evidence ends at the break. The originating confirmed
+        // swing supplies the distinct structural validity reference.
+        line.new(broken.occurred, broken.mid, t.occurred, broken.mid, xloc=xloc.bar_time, color=color.new(col, 25), width=1, style=line.style_dotted)
+        string captionText = caption + (showBrokenPrice ? "\nBroken " + u.brokenClass + " · " + broken.midText : "")
+        // Validity is supplied by EDGE's L record, never inferred from candles.
+        // The active reference is a directional ray; a confirmed invalidation
+        // is a finite amber solid segment with a tick at the exported migration.
+        // Original trigger and broken-pivot label stay unchanged; no added text.
+        if f_originReferenceVisible(p, lifecycle)
+            CanonicalState anchor = f_cState(p, lifecycle.anchorKey)
+            color validityColor = invalidated ? #D97706 : bullish ? bullColor : bearColor
+            int validityEnd = invalidated ? lifecycle.invalidatedAt : t.occurred
+            line.new(anchor.occurred, anchor.mid, validityEnd, anchor.mid, xloc=xloc.bar_time, extend=invalidated ? extend.none : extend.right, color=validityColor, width=invalidated ? 3 : 2, style=invalidated ? line.style_solid : line.style_dashed)
+            if invalidated
+                // Display-only tick height relative to the originating MRZ.
+                float tickHalf = math.max((anchor.upper - anchor.lower) * 0.12, syminfo.mintick * 2)
+                line.new(validityEnd, anchor.mid - tickHalf, validityEnd, anchor.mid + tickHalf, xloc=xloc.bar_time, extend=extend.none, color=validityColor, width=2, style=line.style_solid)
+        label.new(t.occurred, t.mid, captionText, xloc=xloc.bar_time, style=label.style_label_left, color=color.new(col, 100), textcolor=col, size=size.small, tooltip=lifecycle.invalidationId)
+    else
+        line.new(broken.occurred, broken.mid, right, broken.mid, xloc=xloc.bar_time, extend=extendReference ? extend.right : extend.none, color=referenceColor, width=invalidated ? 2 : 1, style=invalidated ? line.style_solid : line.style_dashed)
+    if invalidated and p.schema < 5
+        label.new(right, broken.mid, caption + (showBrokenPrice ? "\nBroken " + u.brokenClass + " · " + broken.midText : ""), xloc=xloc.bar_time, style=label.style_label_left, color=#ffc45c, textcolor=#101820, size=size.small, tooltip=lifecycle.invalidationId + "\nInvalidating midpoint: " + str.tostring(lifecycle.invalidatingPrice))
     // Text only, right of the original zone end at the exact trigger midpoint.
     // All canonical drawing lines and tooltip evidence retain their original anchors.
     int triggerLabelX = f_unifiedLabelX(t, base)
-    label.new(triggerLabelX, t.mid, caption, xloc=xloc.bar_time, style=label.style_label_left, color=color.new(col, 100), textcolor=col, size=size.tiny, textalign=text.align_left, text_formatting=text.format_bold, tooltip=caption + "\nUTC-4: " + u.occurredText + "\nTrigger midpoint: " + t.midText + "\nBroken " + u.brokenClass + ": " + broken.midText)
-    if showBrokenPrice
-        f_drawBrokenPrice("Broken " + u.brokenClass + " · " + broken.midText, broken.mid, right, triggerLabelX, col, d.focused)
+    if not invalidated and p.schema < 5
+        label.new(triggerLabelX, t.mid, caption, xloc=xloc.bar_time, style=label.style_label_left, color=color.new(col, 100), textcolor=col, size=size.tiny, textalign=text.align_left, text_formatting=text.format_bold, tooltip=caption + "\nUTC-4: " + u.occurredText + "\nTrigger midpoint: " + t.midText + "\nBroken " + u.brokenClass + ": " + broken.midText)
+    if showBrokenPrice and not invalidated and p.schema < 5
+        f_drawBrokenPrice("Broken " + u.brokenClass + " · " + broken.midText, broken.mid, right, triggerLabelX, referenceColor, d.focused)
     true
 
 var table notice = table.new(position.bottom_right, 1, 1)

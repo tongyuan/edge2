@@ -37,7 +37,7 @@
 .radar3-structure-tile > strong { font-size: .7rem; }
 .radar3-tracker:not(.is-badge) > strong { font-size: 1.12rem; line-height: 1.1; }
 .radar3-tracker:not(.is-badge):disabled > strong { font-size: .7rem; }
-.radar3-tracker:not(.is-badge):last-child { grid-column: 1 / -1; min-height: 34px; flex-direction: row; gap: 7px; }
+.radar3-tracker.radar3-mss-tile { grid-column: 1 / -1; min-height: 34px; flex-direction: row; gap: 7px; }
 .radar3-route { min-width: 0; padding: 7px; border: 1px solid currentColor; border-radius: 9px; }
 .radar3-route h3 { margin: 0 0 6px; text-align: center; font-size: 1rem; }
 .radar3-opportunity-control { display: flex; flex-wrap: wrap; width: 100%; min-height: 38px; align-items: center; justify-content: space-between; gap: 3px 5px; padding: 6px 8px; margin-top: 5px; background: var(--radar-panel); border: 1px solid var(--radar-line); color: inherit; border-radius: 7px; font-size: .72rem; text-align: start; }
@@ -60,7 +60,7 @@
 .radar3-tracker:not(:disabled):hover, .radar3-breadth-pill:hover, .radar3-opportunity-control:not(:disabled):hover { filter: brightness(1.3); }
 .radar3-active :is(.tone-premium, .tone-ascending, .tone-hh, .tone-hl, .tone-buy, .tone-act) { --tone: var(--radar-green); color: var(--tone); }
 .radar3-active :is(.tone-discount, .tone-descending, .tone-lh, .tone-ll, .tone-sell) { --tone: var(--radar-red); color: var(--tone); }
-.radar3-active :is(.tone-equilibrium, .tone-undetermined, .tone-unavailable, .tone-mss) { --tone: var(--radar-slate); color: var(--tone); }
+.radar3-active :is(.tone-equilibrium, .tone-undetermined, .tone-unavailable, .tone-mss, .tone-eh, .tone-el) { --tone: var(--radar-slate); color: var(--tone); }
 .radar3-active :is(.tone-transitional, .tone-sd) { --tone: var(--radar-amber); color: var(--tone); }
 .radar3-active .tone-nm { --tone: #c88af7; color: var(--tone); }
 .radar3-active .tone-mrz { --tone: #48c9fa; color: var(--tone); }

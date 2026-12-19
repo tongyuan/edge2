@@ -75,6 +75,21 @@
           });
           return `/mrz/symbols?${params}`;
         }
+        const development = parsed.searchParams.get("development");
+        if (kind === "STRUCTURAL_EH_CONFIRMED" || kind === "STRUCTURAL_EL_CONFIRMED") {
+          const checkpoint = parsed.searchParams.get("checkpoint") || "";
+          const instrument = parsed.searchParams.get("instrument_id") || "";
+          const [epoch, publication, extra] = checkpoint.split(":");
+          if (!/^SD:[a-f0-9]{24}$/.test(development || "") || event !== development
+            || !UUID_PATTERN.test(epoch) || !/^[1-9][0-9]*$/.test(publication || "")
+            || extra !== undefined || !UUID_PATTERN.test(instrument)) return "/";
+          const params = new URLSearchParams({symbol, tab: "map", development, event,
+            event_kind: kind, checkpoint, instrument_id: instrument});
+          return `/mrz/symbols?${params}`;
+        }
+        if (development && /^[1-9][0-9]*$/.test(development)) {
+          return `/mrz/symbols?symbol=${encodeURIComponent(symbol)}&focus=migration-path&development=${development}`;
+        }
         return `/mrz/symbols?symbol=${encodeURIComponent(symbol)}`;
       }
       if (parsed.pathname === "/mrz/pressure") return `/mrz/events?symbol=${encodeURIComponent(symbol)}`;

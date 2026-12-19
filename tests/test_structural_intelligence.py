@@ -295,6 +295,14 @@ class StructuralIntelligenceTests(unittest.TestCase):
         self.assertLess(result["history_state_count"], len(rows))
         self.assertFalse(any(item["pivot_event_key"] == "e4" and item["maturity"] == "confirmed" for item in result["pivots"]))
 
+    def test_equal_development_requires_confirmation(self):
+        for kind in ("EH", "EL"):
+            confirmed = {"latest_development": {"type": kind, "maturity": "confirmed", "development_id": kind}}
+            developing = {"latest_development": {"type": kind, "maturity": "developing", "development_id": kind + "-dev"}}
+            self.assertEqual(meaningful_development(None, confirmed), confirmed["latest_development"])
+            self.assertIsNone(meaningful_development(None, developing))
+            self.assertIsNone(meaningful_development(confirmed, confirmed))
+
     def test_meaningful_development_deduplicates_lifecycle_identity(self):
         current = classify_structural_history(history([100, 90, 95, 92]))
         self.assertIsNotNone(meaningful_development(None, current))

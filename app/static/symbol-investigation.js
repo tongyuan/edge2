@@ -10,6 +10,7 @@
     deep_discount: "Deep Discount", shallow_discount: "Shallow Discount", at_eqm: "Equilibrium",
     shallow_premium: "Shallow Premium", deep_premium: "Deep Premium",
   };
+  const developmentLabels = { HH: "Higher high", HL: "Higher low", LH: "Lower high", LL: "Lower low", EH: "Equal high", EL: "Equal low" };
   const typeLabels = {
     MRZ_ACTIVATED: "MRZ Activation", MRZ_MIGRATED: "MRZ Migration", MRZ_NEAR_MISS: "Near Miss",
     BTD_RECLAIM: "BTD Reclaim", STR_REJECTION: "STR Rejection",
@@ -21,6 +22,15 @@
   const exactTime = (value) => globalObject.formatOperatorTimestamp?.(value);
   const label = (item) => item.label || typeLabels[item.event_type] || human(item.event_type);
   const proof = (version, evidence) => version && evidence ? `${evidence}|${version}` : null;
+
+  function pivotProvenance(item) {
+    return ({
+      verified_inputs: "Verified canonical inputs",
+      partial: "Partial canonical evidence",
+      unverified: "Canonical MRZ history · original publication unverified",
+      native_unsealed: "Canonical MRZ history · original publication unverified",
+    })[item.verification] || (item.verification ? human(item.verification) : "Canonical MRZ history");
+  }
 
   function canonicalDecimal(value) {
     if (value == null || !/^-?\d+(?:\.\d+)?$/.test(String(value))) return null;
@@ -46,10 +56,12 @@
       const entry = supportById.get(event.mss_id);
       const sealed = event.provenance?.sealed_proof;
       const invalidating = reference(event.invalidation?.trigger);
+      const invalidationAnchor = reference(event.invalidation_pivot);
       return { ...event, unified: true, canonical_event_id: `mss:${event.mss_id}`, category: "MSS",
         effective_at: event.occurred_at, known_at: sealed?.seal_recorded_at,
         stateKey: trigger?.event_key, brokenStateKey: broken?.event_key, previousStateKey: previous?.event_key,
-        invalidatingStateKey: invalidating?.event_key,
+        invalidatingStateKey: invalidating?.event_key, invalidationStateKey: invalidationAnchor?.event_key,
+        invalidation_reference: event.invalidation_pivot ? {type:event.invalidation_pivot.classification, midpoint:event.invalidation_pivot.midpoint, sequence:event.invalidation_pivot.sequence} : null,
         lower_bound: event.trigger.lower ?? trigger?.lower, upper_bound: event.trigger.upper ?? trigger?.upper,
         price: event.trigger.midpoint, migration_midpoint: event.trigger.midpoint,
         broken_reference: { type: event.broken_pivot.classification, midpoint: event.broken_pivot.midpoint },
@@ -66,7 +78,7 @@
         effective_at: event.occurred_at, known_at: event.provenance?.publication_recorded_at,
         originalTriggerStateKey: origin.stateKey, stateKey: trigger?.event_key,
         price: event.trigger.midpoint, migration_midpoint: event.trigger.midpoint,
-        broken_reference: origin.broken_reference, originalBreak: origin,
+        broken_reference: origin.broken_reference, invalidation_reference: origin.invalidation_reference, originalBreak: origin,
       }];
     });
     return [...breaks, ...invalidations];
@@ -122,11 +134,12 @@
       const confirmation = byKey.get(pivot.confirmation_event_key);
       pivots.set(pivot.development_id, { ...pivot, canonical_event_id: pivot.development_id,
         event_type: `STRUCTURAL_${pivot.type}_${pivot.maturity.toUpperCase()}`,
-        category: confirmed && ["HH", "HL", "LH", "LL"].includes(pivot.type) ? pivot.type : "pivot",
+        category: confirmed && Object.hasOwn(developmentLabels, pivot.type) ? pivot.type : "pivot",
         label: `${pivot.type} · ${human(pivot.maturity)}`, effective_at: pivot.event_time,
         known_at: pivot.confirmation_time || pivot.first_known_time, price: pivot.midpoint,
+        verification: pivot.verification || intelligence.classification_verification || intelligence.evidence_snapshot?.verification_status || "native_unsealed",
         stateKey: anchor?.event_key, activation_event_key: anchor?.activation_event_key,
-        confirmation_at: confirmation?.observed_at, confirmation_ref: pivot.confirmation_version_id || confirmation?.event_key });
+        confirmation_at: pivot.confirmation_occurred_at || confirmation?.observed_at, confirmation_ref: pivot.confirmation_version_id || confirmation?.event_key });
     }
 
     const opportunities = opportunity?.opportunity_history || [];
@@ -176,12 +189,16 @@
     const rows = [...unique.values()].sort((a, b) => instant(b.effective_at || b.known_at) - instant(a.effective_at || a.known_at)
       || order(b) - order(a) || (b.sequence || 0) - (a.sequence || 0) || instant(b.known_at) - instant(a.known_at)
       || a.canonical_event_id.localeCompare(b.canonical_event_id));
-    return { rows, mrz, near, mss, current: mrz.at(-1) || null, states };
+    const developmentAliases = new Map((history.structural_developments || []).map(row => [String(row.id), row.development_key]));
+    return { rows, mrz, near, mss, current: mrz.at(-1) || null, states, developmentAliases };
   }
 
   function resolve(model, options = {}) {
     const { event, evidenceId, versionId, kind, development } = options;
-    if (development) return model.rows.find((row) => row.development_id === development) || null;
+    if (development) {
+      const identity = model.developmentAliases?.get(String(development)) || development;
+      return model.rows.find((row) => row.development_id === identity) || null;
+    }
     const exact = model.rows.find((row) => event && row.canonical_event_id === event && (!kind || row.event_type === kind)
         && (!evidenceId || row.evidence_id === evidenceId || row.trigger_evidence?.evidence_id === evidenceId)
         && (!versionId || row.version_id === versionId || row.trigger_evidence?.version_id === versionId));
@@ -247,6 +264,7 @@
     if (isMss) {
       const broken = selected.broken_reference;
       prices = broken ? [[`Broken ${broken.type} price`, broken.midpoint]] : [];
+      if (selected.invalidation_reference) prices.push([`Invalidation ${selected.invalidation_reference.type} price`, selected.invalidation_reference.midpoint]);
       if (selected.unified) prices.push([selected.isInvalidation ? "Invalidating migration midpoint" : "Triggering migration midpoint", selected.migration_midpoint]);
     } else if (isMrz || isNear) {
       prices = [["Upper bound", selected.upper_bound], ["Midpoint", selected.price], ["Lower bound", selected.lower_bound]];
@@ -264,6 +282,15 @@
     if (isMss && selected.known_at) field(headline, "Seal recorded at (New York)", exactTime(selected.known_at));
     if (!isMss) field(headline, "Route", selected.route);
     if (isStdev) field(headline, "Observation", human(selected.observation_type));
+    if (isPivot) {
+      field(headline, "Structural development", developmentLabels[selected.type] || selected.type);
+      field(headline, "Confirmation", human(selected.maturity));
+      if (selected.maturity === "confirmed") {
+        field(headline, "Confirming migration (New York)", exactTime(selected.confirmation_at) || "Unavailable");
+        field(headline, "First known in available evidence (New York)", exactTime(selected.known_at) || "Unavailable");
+      }
+      field(headline, "Evidence provenance", pivotProvenance(selected));
+    }
     const location = (selected.ipda_location || selected.structural_location || selected.formation_ipda_location || "").replace(/_core_mrz$/, "");
     field(headline, "IPDA Location", selected.ipda_location_label || locations[location] || human(location));
     if (isNear) {
@@ -275,17 +302,18 @@
         : selected.exportIssue || "The selected candidate could not be matched to the export evidence."));
     }
     const bias = { BUY: "bullish", SELL: "bearish" }[isOpportunity ? selected.category : selected.direction];
-    field(headline, "MSS Bias", bias && (isOpportunity || (isMss && selected.opportunity_status))
+    field(headline, "MSS Direction", bias && (isOpportunity || (isMss && selected.opportunity_status))
       ? bias[0].toUpperCase() + bias.slice(1) : null);
     const status = human(selected.opportunity_status);
-    field(headline, "Bias status", isMss && historical && status ? `${status} at replay boundary` : status);
+    field(headline, "Legacy opportunity status", isMss && historical && status ? `${status} at replay boundary` : status);
     if (selected.unified && selected.validity) {
       const origin = selected.originalBreak || selected;
       const inv = selected.invalidation;
       field(headline, "Original MSS occurred", exactTime(origin.occurred_at));
       field(headline, "Triggering migration", origin.trigger.sequence ? `#${origin.trigger.sequence}` : null);
       field(headline, "Broken confirmed pivot", `${origin.broken_pivot.classification} #${origin.broken_pivot.sequence}`);
-      field(headline, "Structural validity", human(selected.validity.toLowerCase()));
+      field(headline, "Invalidation reference", origin.invalidation_pivot ? `${origin.invalidation_pivot.classification} #${origin.invalidation_pivot.sequence} · ${origin.invalidation_pivot.midpoint}` : origin.lifecycle_version ? "Originating confirmed pivot unavailable" : null);
+      field(headline, "Structural validity", selected.validity === "INTACT" ? "Active" : human(selected.validity.toLowerCase()));
       const seconds = selected.lifecycle_duration_seconds;
       field(headline, "Lifecycle duration", seconds == null ? "Unavailable" : `${Math.floor(seconds / 86400)}d ${Math.floor(seconds % 86400 / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`);
       if (inv) field(headline, "Invalidating migration",
@@ -296,19 +324,19 @@
       const { support, lifecycle, trigger, broken_pivot: pivot } = selected;
       field(headline, "Triggering migration", trigger.sequence ? `#${trigger.sequence}` : null);
       field(headline, "Broken confirmed pivot", [pivot.classification, pivot.sequence && `#${pivot.sequence}`].filter(Boolean).join(" "));
-      field(headline, "Structural break", support ? (support.structurally_intact ? "Intact" : "Invalidated") : "Validity unavailable");
-      field(headline, "Bias support", support?.active_lifecycle_eligible ? `Supports current ${bias} bias`
-        : selected.currentLifecycle ? `Invalidated support for current ${bias} bias`
-          : lifecycle?.closure?.reason === "opposing_mss" ? "Bias replaced" : "No current support from this break");
+      field(headline, "Structural break", support ? (support.structurally_intact ? "Structurally valid" : "Invalidated") : "Validity unavailable");
+      field(headline, "Legacy opportunity support", support?.active_lifecycle_eligible ? `Supports historical ${bias} opportunity`
+        : selected.currentLifecycle ? `Invalidated historical ${bias} support`
+          : lifecycle?.closure?.reason === "opposing_mss" ? "Legacy opportunity replaced" : "No current support from this break");
       if (support?.invalidation) {
         const invalidation = support.invalidation;
         field(headline, "Invalidating migration",
           [invalidation.sequence && `#${invalidation.sequence}`, invalidation.midpoint, exactTime(invalidation.occurred_at)].filter(Boolean).join(" · "));
       }
-      if (lifecycle?.closure) field(headline, "Bias ended", exactTime(lifecycle.closure.migration.occurred_at));
+      if (lifecycle?.closure) field(headline, "Legacy opportunity ended", exactTime(lifecycle.closure.migration.occurred_at));
       if (selected.currentLifecycle) {
-        field(headline, "Bias since", exactTime(lifecycle.commenced_at));
-        field(headline, "Intact supporting MSS", String(lifecycle.intact_support_count));
+        field(headline, "Legacy opportunity since", exactTime(lifecycle.commenced_at));
+        field(headline, "Active supporting MSS", String(lifecycle.intact_support_count));
       }
     }
     target.append(headline);
@@ -324,7 +352,7 @@
     if (relatedMss.length > 1 && onSelect) {
       const list = element("div", "investigation-facts");
       for (const event of relatedMss) {
-        const intact = event.support?.structurally_intact ? "Intact" : "Invalidated";
+        const intact = event.validity === "INTACT" || event.support?.structurally_intact ? "Active" : event.validity === "UNRESOLVED" ? "Unresolved" : "Invalidated";
         const choice = element("button", "quiet-button",
           `${label(event)} · ${exactTime(event.effective_at)} · ${intact}`);
         choice.type = "button";
@@ -353,7 +381,7 @@
     }
   }
 
-  const api = { create, unifiedMssRows, resolve, filtered, label, render };
+  const api = { create, unifiedMssRows, resolve, filtered, label, pivotProvenance, render };
   globalObject.edgeSymbolInvestigation = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(typeof window === "undefined" ? globalThis : window);

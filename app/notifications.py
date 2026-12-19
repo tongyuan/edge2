@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Literal
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from uuid import UUID
 
 from psycopg2.extras import Json, RealDictCursor
@@ -27,6 +27,7 @@ PRESSURE_EVENT_TYPE = "POST_ACTIVATION_PRESSURE_CHANGED"
 PRESSURE_DIRECTIONS = {"UP", "DOWN"}
 PUSH_SYMBOL_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9:._-]{0,39}$")
 PUSH_CANDIDATE_PATTERN = re.compile(r"^[a-f0-9]{64}$")
+PUSH_DEVELOPMENT_PATTERN = re.compile(r"^SD:[a-f0-9]{24}$")
 def should_notify_pressure_transition(previous_state: str, current_state: str) -> bool:
     """Return whether a persisted state change enters directional pressure."""
     return previous_state != current_state and current_state in PRESSURE_DIRECTIONS
@@ -84,7 +85,29 @@ def build_push_destination(
             f"&symbol={encoded_symbol}&transition={transition_id}"
         )
     if event_type == "STRUCTURAL_DEVELOPMENT":
-        development_id = (event_context or {}).get("structural_development_id")
+        context = event_context or {}
+        kind = context.get("structural_development_type")
+        if kind in {"EH", "EL"}:
+            try:
+                path = urlsplit(context["canonical_evidence_ref"])
+                params = parse_qs(path.query)
+                development = params["development"][0]
+                epoch, publication = params["checkpoint"][0].split(":")
+                instrument = str(UUID(params["instrument_id"][0]))
+                if (path.scheme or path.netloc or path.path != "/mrz/symbols"
+                        or params["symbol"] != [symbol]
+                        or not PUSH_DEVELOPMENT_PATTERN.fullmatch(development)
+                        or int(publication) < 1):
+                    return "/"
+                checkpoint = f"{UUID(epoch)}:{int(publication)}"
+            except (KeyError, ValueError, TypeError, IndexError):
+                return "/"
+            return "/mrz/symbols?" + urlencode({
+                "symbol": symbol, "tab": "map", "development": development,
+                "event": development, "event_kind": f"STRUCTURAL_{kind}_CONFIRMED",
+                "checkpoint": checkpoint, "instrument_id": instrument,
+            })
+        development_id = context.get("structural_development_id")
         try:
             development_id = int(development_id)
         except (TypeError, ValueError):
@@ -810,13 +833,91 @@ class NotificationRepository:
                 cursor, active_dhr=enabled(cursor), sealed_only=True,
             )
 
-    @staticmethod
+    def _equal_development_links(self, cursor, trigger_event_id: str | None) -> dict:
+        """Pin newly eligible equal turns to their original forward CEL seal."""
+        from app.cel import CanonicalEvidenceLedger, Checkpoint
+        from app.cel_capture import CelIntegrityError
+        from app.cel_replay import CanonicalReplay
+
+        ledger = CanonicalEvidenceLedger(self.database_url)
+        with cursor.connection.cursor(cursor_factory=RealDictCursor) as evidence:
+            evidence.execute("""
+                SELECT DISTINCT ON (d.id) d.id, d.symbol, d.development_type,
+                    d.pivot_event_key, d.supporting_event_keys, d.event_time,
+                    pivot.new_core_mrz_midpoint, pivot.new_core_mrz_lower, pivot.new_core_mrz_upper,
+                    publication.epoch_id, publication.publication_no, revision.instrument_id
+                FROM structural_developments d
+                JOIN structural_development_alert_release release ON release.singleton
+                JOIN notification_preferences prefs ON prefs.singleton
+                JOIN observations source ON source.event_id = d.source_trigger_event_id
+                JOIN mrz_events pivot ON pivot.event_key = d.pivot_event_key
+                JOIN cel_capture capture ON capture.operation_key = 'observation:' || d.source_trigger_event_id
+                    AND capture.origin = 'forward'
+                JOIN cel_publication publication USING (epoch_id, capture_id)
+                JOIN cel_revision revision USING (epoch_id, capture_id)
+                JOIN cel_instrument instrument ON instrument.instrument_id = revision.instrument_id
+                    AND instrument.symbol = d.symbol
+                WHERE d.live_eligible AND d.development_type IN ('EH', 'EL') AND d.maturity = 'confirmed'
+                    AND release.available AND release.detector_version = d.detector_version
+                    AND (to_jsonb(release)->>'equal_levels_live_after') IS NOT NULL
+                    AND prefs.structural_development_enabled AND prefs.structural_development_enabled_at IS NOT NULL
+                    AND (prefs.alert_scope = 'ALL_SYMBOLS' OR EXISTS (
+                        SELECT 1 FROM saved_symbol_groups g WHERE d.symbol = ANY(g.member_symbols)
+                    ))
+                    AND LEAST(d.first_known_time, source.observed_at, source.received_at)
+                        >= GREATEST(release.live_after, (to_jsonb(release)->>'equal_levels_live_after')::timestamptz,
+                                    prefs.structural_development_enabled_at)
+                    AND (%s::text IS NULL OR d.source_trigger_event_id = %s)
+                    AND NOT EXISTS (SELECT 1 FROM web_push_notifications n
+                                    WHERE n.source_event_key = d.development_key)
+                ORDER BY d.id, publication.recorded_at, publication.publication_no
+                """, (trigger_event_id, trigger_event_id))
+            candidates = evidence.fetchall()
+            links = {}
+            for candidate in candidates:
+                checkpoint = Checkpoint(candidate["epoch_id"], candidate["publication_no"])
+                try:
+                    aliases = ledger.native_mrz_references(checkpoint, candidate["instrument_id"], cursor=evidence)
+                    anchor = aliases.get(candidate["pivot_event_key"])
+                    confirmation = aliases.get(candidate["supporting_event_keys"][-1])
+                    if not anchor or not confirmation:
+                        continue
+                    view = CanonicalReplay(ledger, candidate["symbol"], checkpoint, _publication_cursor=evidence)
+                    matches = [
+                        p for p in view.intelligence()["pivots"]
+                        if p["type"] == candidate["development_type"] and p["maturity"] == "confirmed"
+                        and p["pivot_event_key"] == anchor and p["confirmation_event_key"] == confirmation
+                        and Decimal(p["midpoint"]) == candidate["new_core_mrz_midpoint"]
+                        and Decimal(p["lower"]) == candidate["new_core_mrz_lower"]
+                        and Decimal(p["upper"]) == candidate["new_core_mrz_upper"]
+                        and datetime.fromisoformat(p["event_time"]) == candidate["event_time"]
+                    ]
+                except (CelIntegrityError, ValueError, KeyError):
+                    LOGGER.warning("Unable to verify a confirmed equal structural development at its original seal")
+                    continue
+                if len(matches) != 1:
+                    continue
+                identity = matches[0]["development_id"]
+                links[str(candidate["id"])] = {
+                    "path": "/mrz/symbols?" + urlencode({
+                        "symbol": candidate["symbol"], "tab": "map", "development": identity,
+                        "event": identity, "event_kind": f"STRUCTURAL_{candidate['development_type']}_CONFIRMED",
+                        "checkpoint": checkpoint.token, "instrument_id": candidate["instrument_id"],
+                    }),
+                    "lower": str(candidate["new_core_mrz_lower"]),
+                    "upper": str(candidate["new_core_mrz_upper"]),
+                    "midpoint": str(candidate["new_core_mrz_midpoint"]),
+                }
+            return links
+
     def _reconcile_structural_developments(
-        cursor, *, active_dhr: bool, sealed_only: bool = False, trigger_event_id: str | None = None,
+        self, cursor, *, active_dhr: bool, sealed_only: bool = False, trigger_event_id: str | None = None,
     ) -> list[int]:
         from app.dhr_capture import not_recovered_source
 
+        links = self._equal_development_links(cursor, trigger_event_id)
         query = """
+            WITH equal_links AS (SELECT %s::jsonb AS links)
             INSERT INTO web_push_notifications (
                 source_event_key, source_trigger_event_id, event_type,
                 symbol, route_owner, structural_location,
@@ -832,8 +933,9 @@ class NotificationRepository:
                 pivot.route_owner, pivot.structural_location,
                 pivot.new_core_mrz_lower, pivot.new_core_mrz_upper,
                 development.event_time, development.first_known_time,
-                '/mrz/symbols?symbol=' || development.symbol
-                    || '&focus=migration-path&development=' || development.id,
+                COALESCE(equal_links.links->development.id::text->>'path',
+                    '/mrz/symbols?symbol=' || development.symbol
+                    || '&focus=migration-path&development=' || development.id),
                 development.id, development.development_type,
                 development.maturity, development.migration_structure,
                 development.route_hypothesis,
@@ -841,7 +943,17 @@ class NotificationRepository:
             FROM structural_developments AS development
             INNER JOIN mrz_events AS pivot
               ON pivot.event_key = development.pivot_event_key
+            CROSS JOIN equal_links
             WHERE development.live_eligible = TRUE
+              AND (
+                  development.development_type NOT IN ('EH', 'EL')
+                  OR (
+                      equal_links.links ? development.id::text
+                      AND pivot.new_core_mrz_lower = (equal_links.links->development.id::text->>'lower')::numeric
+                      AND pivot.new_core_mrz_upper = (equal_links.links->development.id::text->>'upper')::numeric
+                      AND pivot.new_core_mrz_midpoint = (equal_links.links->development.id::text->>'midpoint')::numeric
+                  )
+              )
               AND NOT EXISTS (
                   SELECT 1 FROM web_push_notifications existing
                   WHERE existing.source_event_key = development.development_key
@@ -871,7 +983,7 @@ class NotificationRepository:
 
         if active_dhr:
             query += not_recovered_source("development.source_trigger_event_id")
-        parameters = (sealed_only,) if trigger_event_id is None else (sealed_only, trigger_event_id)
+        parameters = (Json(links), sealed_only) if trigger_event_id is None else (Json(links), sealed_only, trigger_event_id)
         cursor.execute(query + " ON CONFLICT (source_event_key) DO NOTHING RETURNING id", parameters)
         return [int(row[0]) for row in cursor.fetchall()]
 
@@ -1863,11 +1975,14 @@ def notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
         name = "Bullish MSS Invalidated" if row["mss_opportunity"] == "BUY" else "Bearish MSS Invalidated"
         context = row["mss_invalidation_context"]
         broken = "LH" if row["mss_opportunity"] == "BUY" else "HL"
+        anchor = context.get("invalidation_pivot")
+        reference = (f"Originating {anchor['classification']} #{anchor['sequence']}: {anchor['midpoint']}"
+                     if anchor else f"Broken {broken}: {row['mss_broken_pivot_price']}")
         destination = build_push_destination("MSS_INVALIDATED", symbol, row)
         return {
             "version": 2, "event_type": row["event_type"], "event_id": row["source_event_key"],
             "source_event_key": row["source_event_key"], "title": f"{symbol} — {name}", "event_name": name,
-            "body": f"Broken {broken}: {row['mss_broken_pivot_price']} · Invalidated by migration #{context['migration_sequence']} at {context['migration_midpoint']}",
+            "body": f"{reference} · Invalidated by migration #{context['migration_sequence']} at {context['migration_midpoint']}",
             "symbol": symbol, "opportunity": row["mss_opportunity"], "occurred_at": iso(row["occurred_at"]),
             "original_mss_id": context["original_mss_id"], "destination": destination, "url": destination,
         }
@@ -1948,6 +2063,8 @@ def notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
             "LH": "Lower High",
             "HH": "Higher High",
             "LL": "Lower Low",
+            "EH": "Equal High",
+            "EL": "Equal Low",
         }
         title_labels = {
             ("HL", "developing"): "Emerging Accumulation",
@@ -1957,14 +2074,20 @@ def notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
             ("HH", "confirmed"): "Higher High Confirmed",
             ("LL", "confirmed"): "Lower Low Confirmed",
         }
-        title = f"{symbol} — {title_labels.get((development_type, maturity), 'Structural Development')}"
         event_name = "Structural Development"
-        body = (
-            f"{development_labels.get(development_type, development_type)} · "
-            f"{maturity.title()} · "
-            f"{str(row['migration_structure']).title()} structure · "
-            f"{str(row['route_hypothesis']).replace('_', ' ').title()}"
-        )
+        if development_type in {"EH", "EL"}:
+            name = development_labels[development_type]
+            title = f"{symbol} · {name} ({development_type}) confirmed"
+            midpoint = (Decimal(row["core_mrz_lower"]) + Decimal(row["core_mrz_upper"])) / 2
+            body = f"{name} ({development_type}) · Confirmed · Pivot {display_decimal(midpoint)}"
+        else:
+            title = f"{symbol} — {title_labels.get((development_type, maturity), 'Structural Development')}"
+            body = (
+                f"{development_labels.get(development_type, development_type)} · "
+                f"{maturity.title()} · "
+                f"{str(row['migration_structure']).title()} structure · "
+                f"{str(row['route_hypothesis']).replace('_', ' ').title()}"
+            )
     elif event_type == "STRUCTURAL_TRANSITION":
         previous_hypothesis = str(row["previous_hypothesis"])
         candidate_hypothesis = str(row["candidate_hypothesis"])
@@ -2087,6 +2210,9 @@ def notification_payload(row: Mapping[str, Any]) -> dict[str, Any]:
             "route_hypothesis": str(row["route_hypothesis"]),
             "canonical_evidence_ref": str(row["canonical_evidence_ref"]),
         })
+        if row["structural_development_type"] in {"EH", "EL"}:
+            payload["pivot_midpoint"] = decimal_text((Decimal(row["core_mrz_lower"]) + Decimal(row["core_mrz_upper"])) / 2)
+            payload["confirmation_first_known_at"] = occurred_at
     elif event_type == "STRUCTURAL_TRANSITION":
         payload.update({
             "structural_transition_id": int(row["structural_transition_id"]),

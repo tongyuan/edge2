@@ -22,6 +22,8 @@ from app.validation import normalize_symbol
 
 MIGRATION = "MRZ_MIGRATED"
 ACTIVATION = "MRZ_ACTIVATED"
+LIFECYCLE_VERSION = "MSS-LIFECYCLE-4"
+ANCHOR_UNAVAILABLE = "unavailable_originating_invalidation_pivot"
 
 
 def stable_id(kind, *parts):
@@ -67,6 +69,33 @@ def chain_problem(row, previous, position):
             previous["new_core_mrz_lower"], previous["new_core_mrz_upper"], previous["route_owner"]):
         return "missing_or_mismatched_predecessor"
     return None
+
+
+def originating_invalidation_pivot(prefix, current, positions, broken, direction, blocked_anchors, require_published):
+    """Freeze the actual originating swing, including confirmation at the break.
+
+    The immediately preceding swing of the requisite side must be an eligible
+    confirmed HL/LL/EL or LH/HH/EH after the broken pivot. Never search past an
+    intervening ineligible swing to manufacture an anchor.
+    """
+    eligible = {"HL", "LL", "EL"} if direction == "BUY" else {"LH", "HH", "EH"}
+    side = {"LOW", "HL", "LL", "EL"} if direction == "BUY" else {"HIGH", "HH", "LH", "EH"}
+    chain = [*prefix, current]
+    indexed = {**positions, current["event_key"]: len(prefix)}
+    turns = classify_structural_history(chain, checkpoint_ordered=True)["pivots"]
+    swing = next((pivot for pivot in reversed(turns) if pivot["type"] in side and
+                  pivot["maturity"] == "confirmed" and indexed[pivot["pivot_event_key"]] > positions[broken["event_key"]]), None)
+    if not swing or swing["type"] not in eligible:
+        return None
+    anchor = chain[indexed[swing["pivot_event_key"]]]
+    confirmation = chain[indexed[swing["confirmation_event_key"]]]
+    if anchor["trigger_event_id"] in blocked_anchors:
+        return None
+    if require_published:
+        publications = [row.get("publication_no") for row in (anchor, confirmation, current)]
+        if not all(publications) or not publications[0] <= publications[1] <= publications[2]:
+            return None
+    return {**state_ref(anchor), "classification": swing["type"], "confirmation": state_ref(confirmation)}
 
 
 def scan_mss(symbol, instrument_id, rows, *, verified=(), blocked_anchors=frozenset(), require_published=False):
@@ -135,6 +164,7 @@ def scan_mss(symbol, instrument_id, rows, *, verified=(), blocked_anchors=frozen
                             remaining.discard(origin)
                             comparison = positions[pivot["comparison_event_key"]]
                             start = max(0, min(comparison - 1, positions[pivot["pivot_event_key"]] - 1))
+                            invalidation_pivot = originating_invalidation_pivot(prefix, current, positions, anchor, direction, blocked_anchors, require_published)
                             event = {
                                 "mss_id": stable_id("unified-mss", instrument_id, direction, origin[1], origin[2]),
                                 "symbol": symbol, "canonical_instrument_id": instrument_id,
@@ -144,6 +174,8 @@ def scan_mss(symbol, instrument_id, rows, *, verified=(), blocked_anchors=frozen
                                 "trigger": state_ref(current), "confirmation": state_ref(confirmation),
                                 "preceding_migration": state_ref(previous),
                                 "broken_pivot": {**state_ref(anchor), "classification": target},
+                                "invalidation_pivot": invalidation_pivot,
+                                "lifecycle_version": LIFECYCLE_VERSION,
                                 "comparison_pivot": state_ref(prefix[comparison]),
                                 "supporting_sequence": [state_ref(row) for row in prefix[start:]] + [state_ref(current)],
                                 "first_crossing": {
@@ -185,6 +217,7 @@ def retained_event(instrument_id, event):
         "supporting_sequence": seal["broken_reference"]["input_versions"],
         "first_crossing": None,
         "coverage": "retained_sealed_proof_current_chain_unresolved",
+        "invalidation_pivot": None, "lifecycle_version": LIFECYCLE_VERSION,
         "provenance": {"basis": "sealed_proof", "sealed_proof": seal, "original_knowledge_time": None},
     }
 
@@ -206,21 +239,24 @@ def replay_mss_lifecycle(states, events, *, retained=(), reasons=(), as_of=None)
             continue
         midpoint = Decimal(migration["new_core_mrz_midpoint"])
         for mss_id, event in list(intact.items()):
-            threshold = Decimal(event["broken_pivot"]["midpoint"])
+            threshold = Decimal(event["invalidation_pivot"]["midpoint"])
             invalid = midpoint < threshold if event["direction"] == "BUY" else midpoint > threshold
             if not invalid:
                 continue
             reference = state_ref(migration)
             elapsed = (migration["occurred_at"] - datetime.fromisoformat(event["occurred_at"])).total_seconds()
             invalidation = {
-                "event_id": stable_id("unified-mss-invalidation", mss_id),
+                # Retain the existing identity namespace across rule refinements.
+                "event_id": stable_id("unified-mss-invalidation-v2", mss_id),
+                "lifecycle_version": LIFECYCLE_VERSION,
                 "mss_id": mss_id, "symbol": event["symbol"],
                 "canonical_instrument_id": event["canonical_instrument_id"],
                 "direction": event["direction"],
                 "event_type": ("BULLISH_MSS_INVALIDATED" if event["direction"] == "BUY"
                                else "BEARISH_MSS_INVALIDATED"),
                 "occurred_at": reference["occurred_at"], "original_occurred_at": event["occurred_at"],
-                "broken_pivot": event["broken_pivot"], "original_trigger": event["trigger"],
+                "broken_pivot": event["broken_pivot"], "invalidation_pivot": event["invalidation_pivot"],
+                "original_trigger": event["trigger"],
                 "trigger": reference, "lifecycle_duration_seconds": elapsed,
                 "provenance": {
                     "basis": "canonical_migration_projection",
@@ -232,8 +268,14 @@ def replay_mss_lifecycle(states, events, *, retained=(), reasons=(), as_of=None)
             invalidations.append(invalidation)
             del intact[mss_id]
         for event in events_by_trigger.get(migration["event_key"], ()):
-            record = {**event, "validity": "INTACT", "invalidation": None}
-            records[event["mss_id"]] = intact[event["mss_id"]] = record
+            anchor = event.get("invalidation_pivot")
+            record = {**event, "lifecycle_version": LIFECYCLE_VERSION,
+                      "validity": "INTACT" if anchor else "UNRESOLVED", "invalidation": None}
+            records[event["mss_id"]] = record
+            if anchor:
+                intact[event["mss_id"]] = record
+            else:
+                record.update(validity_reason=ANCHOR_UNAVAILABLE, lifecycle_duration_seconds=None)
 
     boundary = as_of if as_of is not None else states[-1]["occurred_at"] if states else None
     for event in intact.values():
@@ -255,6 +297,7 @@ def replay_mss_lifecycle(states, events, *, retained=(), reasons=(), as_of=None)
         "intact_counts": {key: sum(event["direction"] == key for event in confirmed_intact)
                           for key in ("BUY", "SELL")},
         "evaluated_through": boundary.isoformat() if boundary else None,
+        "lifecycle_version": LIFECYCLE_VERSION,
     }
 
 
@@ -320,7 +363,7 @@ def replay_opportunities(states, events, lifecycle=None):
             active["latest_supporting_mss_id"] = event["mss_id"]
             support = {
                 "mss_id": event["mss_id"], "opportunity_id": active["opportunity_id"],
-                "direction": event["direction"], "reference": event["broken_pivot"],
+                "direction": event["direction"], "reference": event.get("invalidation_pivot"),
                 "structurally_intact": True, "invalidation": None,
             }
             active["supports"].append(support)
@@ -351,9 +394,11 @@ def project_instrument(symbol, instrument_id, rows, *, verified=(), blocked_anch
                                 limitations=regime_limitations) if include_regime else None
     if "unresolved_mss_invalidation_lineage" in reasons:
         lifecycle = hold_material_lifecycle(lifecycle, prior_lifecycle)
-    status = "reconciliation_required" if reasons else "available" if rows else "no_mrz_history"
+    anchor_holds = [event["mss_id"] for event in lifecycle["mss_history"] if event.get("validity_reason") == ANCHOR_UNAVAILABLE]
+    display_reasons = sorted(set(reasons) | ({ANCHOR_UNAVAILABLE} if anchor_holds else set()))
+    status = "reconciliation_required" if display_reasons else "available" if rows else "no_mrz_history"
     return {
-        "symbol": symbol, "canonical_instrument_id": instrument_id, "coverage": {"status": status, "reasons": reasons},
+        "symbol": symbol, "canonical_instrument_id": instrument_id, "coverage": {"status": status, "reasons": display_reasons, "unresolved_invalidation_mss_ids": anchor_holds},
         **lifecycle, "unresolved": unresolved,
         **({"migration_regime": regime} if regime is not None else {}),
     }

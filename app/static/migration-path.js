@@ -149,7 +149,14 @@
   }
 
   function hitAt(x, y, cycle = false) {
+    const label = model.hits.find(item => item.callout && x >= item.left && x <= item.right && y >= item.top && y <= item.bottom);
+    if (label) return label;
     const points = model.hits.filter((item) => Math.hypot(x - item.x, y - item.y) <= 10);
+    const references = model.hits.filter(item => item.reference && x >= item.left && x <= item.right && Math.abs(y - item.y) <= 5);
+    if (!points.length && references.length) {
+      const selected = cycle ? references.findIndex(item => item.event.canonical_event_id === model.activeMss?.canonical_event_id) : -1;
+      return references[(selected + 1) % references.length];
+    }
     const choices = points.length ? points : model.hits.filter((item) => x >= item.left && x <= item.right && y >= item.top && y <= item.bottom);
     if (!choices.length) return null;
     const closest = Math.min(...choices.map((item) => Math.hypot(x - item.x, y - item.y)));
@@ -186,61 +193,107 @@
       : { color: "#31ebbc", label: "Bullish MSS" };
   }
 
+  // One marker per canonical migration. An actual invalidation takes visual
+  // precedence at a shared state; every distinct event remains selectable.
+  function groupMssMarkers(events) {
+    const groups = new Map();
+    for (const event of events) {
+      if (!event.stateKey) continue;
+      const group = groups.get(event.stateKey) || [];
+      if (!group.some(item => item.canonical_event_id === event.canonical_event_id)) group.push(event);
+      groups.set(event.stateKey, group);
+    }
+    return new Map([...groups].map(([key, events]) => {
+      const primary = events.find(event => event.isInvalidation) || events[0];
+      return [key, { events, color: primary.isInvalidation ? "#ffc45c" : mssPresentation(primary).color,
+        kind: primary.isInvalidation ? "invalidation" : primary.direction === "SELL" ? "bearish" : "bullish" }];
+    }));
+  }
+
   function mssGeometry(event, records, visible, x, y, plot) {
     if (!event) return null;
     const find = (key) => records.find((record) => record.event_key === key);
-    const reference = find(event.brokenStateKey);
+    const broken = find(event.brokenStateKey);
     const trigger = find(event.stateKey);
     const prior = find(event.previousStateKey);
-    const price = event.broken_reference?.midpoint;
+    const corrected = Boolean(event.lifecycle_version);
+    const anchor = corrected ? find(event.invalidationStateKey) : broken;
+    const price = corrected ? event.invalidation_reference?.midpoint : event.broken_reference?.midpoint;
     const endState = find(event.invalidatingStateKey);
-    const end = endState ? Math.min(plot.right, x(endState)) : plot.right;
-    const referenceX = reference && x(reference);
-    const referenceY = y(price);
-    const isVisible = (record) => record && visible.includes(record);
+    const invalidatedAt = Date.parse(event.invalidation?.occurred_at || "");
+    let endpoint = plot.right;
+    if (event.validity === "INVALIDATED") {
+      if (endState) endpoint = x(endState);
+      else if (Number.isFinite(invalidatedAt)) endpoint = x({time: invalidatedAt});
+      else endpoint = trigger ? x(trigger) : plot.left;
+    } else if (event.validity === "UNRESOLVED" && trigger) endpoint = x(trigger);
     const inside = (yy) => yy >= plot.top && yy <= plot.bottom;
+    const line = (record, value, finish) => {
+      if (!record || value == null || !inside(y(value))) return null;
+      const start = Math.max(plot.left, x(record));
+      const end = Math.min(plot.right, finish);
+      return start < end ? {start,end,y:y(value),price:value} : null;
+    };
+    const isVisible = record => record && visible.includes(record);
+    const brokenPrice = event.broken_reference?.midpoint;
     return {
-      referenceLine: reference && price != null && referenceX < end && end >= plot.left && inside(referenceY)
-        ? { start: Math.max(plot.left, referenceX), end, y: referenceY, price } : null,
-      broken: isVisible(reference) && inside(referenceY) ? { x: referenceX, y: referenceY } : null,
+      referenceLine: line(anchor,price,endpoint),
+      triggerReference: corrected && trigger ? line(broken,brokenPrice,x(trigger)) : null,
+      endpointVisible: endpoint >= plot.left && endpoint <= plot.right,
+      broken: isVisible(broken) && inside(y(brokenPrice)) ? {x:x(broken),y:y(brokenPrice)} : null,
       leg: prior && trigger && prior.chainId === trigger.chainId
-        ? { from: { x: x(prior), y: y(prior.midpoint) }, to: { x: x(trigger), y: y(trigger.midpoint) } } : null,
-      trigger: isVisible(trigger) && inside(y(trigger.midpoint)) ? { x: x(trigger), y: y(trigger.midpoint) } : null,
+        ? {from:{x:x(prior),y:y(prior.midpoint)},to:{x:x(trigger),y:y(trigger.midpoint)}} : null,
+      trigger: isVisible(trigger) && inside(y(trigger.midpoint)) ? {x:x(trigger),y:y(trigger.midpoint)} : null,
     };
   }
 
-  function drawMssCallout(context, point, event, plot, positions, referenceY) {
-    const { color, label } = mssPresentation(event);
-    context.font = "600 12px system-ui";
-    const width = Math.ceil(context.measureText(label).width) + 18;
-    const height = 24;
-    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-    const candidates = [
-      [point.x - width - 14, point.y - height - 12], [point.x + 14, point.y - height - 12],
-      [point.x - width - 14, point.y + 12], [point.x + 14, point.y + 12],
-      [point.x - width / 2, point.y - height - 16], [point.x - width / 2, point.y + 16],
-    ].map(([x, y]) => ({ x: clamp(x, plot.left + 3, plot.right - width - 3),
-      y: clamp(y, plot.top + 3, plot.bottom - height - 3) }));
-    const score = (box) => positions.reduce((total, marker) => total
-      + (marker.cx >= box.x - 8 && marker.cx <= box.x + width + 8
-        && marker.cy >= box.y - 8 && marker.cy <= box.y + height + 8 ? 1 : 0), 0)
-      + (referenceY >= box.y && referenceY <= box.y + height ? 1 : 0);
-    const box = candidates.reduce((best, option) => score(option) < score(best) ? option : best);
+  function placeMssCallouts(items, markers, plot) {
+    const placed = [];
+    const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+    const intersects = (a, b, gap = 4) => a.x < b.x + b.width + gap && a.x + a.width + gap > b.x
+      && a.y < b.y + b.height + gap && a.y + a.height + gap > b.y;
+    for (const item of items) {
+      const { point, width, height } = item;
+      if (width + 6 > plot.right - plot.left || height + 6 > plot.bottom - plot.top) continue;
+      const left = plot.left + 3, right = plot.right - width - 3;
+      const top = plot.top + 3, bottom = plot.bottom - height - 3;
+      const xs = [point.x - width - 12, point.x + 12, point.x - width / 2, left, right];
+      const ys = [point.y - height - 10, point.y + 10, top, bottom];
+      for (let x = left; x < right; x += 20) xs.push(x);
+      for (let y = top; y < bottom; y += 12) ys.push(y);
+      let best = null, bestScore = Infinity;
+      for (const x of xs) for (const y of ys) {
+        const box = {...item, x: clamp(x,left,right), y: clamp(y,top,bottom)};
+        if (placed.some(other => intersects(box, other))) continue;
+        const obscured = markers.some(marker => intersects(box, {x: marker.cx - 8, y: marker.cy - 8, width: 16, height: 16}, 1));
+        if (obscured) continue;
+        const crosses = items.filter(other => other.line && other.line.y >= box.y && other.line.y <= box.y + height
+          && other.line.start <= box.x + width && other.line.end >= box.x).length;
+        const score = Math.hypot(box.x + width/2 - point.x, box.y + height/2 - point.y) + crosses * 180;
+        if (score < bestScore) { best = box; bestScore = score; }
+      }
+      if (best) placed.push(best);
+    }
+    return placed;
+  }
+
+  function drawMssCallout(context, box) {
+    const {point, color, title, reference, anchorLabel, invalidatedBy, width, height, x, y} = box;
     context.strokeStyle = color;
-    context.lineWidth = 1;
+    context.lineWidth = box.focused ? 2 : 1;
     context.beginPath();
     context.moveTo(point.x, point.y);
-    context.lineTo(clamp(point.x, box.x, box.x + width), clamp(point.y, box.y, box.y + height));
+    context.lineTo(Math.max(x, Math.min(x + width, point.x)), Math.max(y, Math.min(y + height, point.y)));
     context.stroke();
     context.fillStyle = "#101d28";
-    context.beginPath();
-    context.roundRect(box.x, box.y, width, height, 6);
-    context.fill();
-    context.stroke();
-    context.textAlign = "left";
-    context.fillStyle = color;
-    context.fillText(label, box.x + 9, box.y + height / 2);
-    return { middle: box.x + width / 2, top: box.y + height / 2, half: width / 2, halfHeight: height / 2 };
+    context.beginPath(); context.roundRect(x,y,width,height,5); context.fill(); context.stroke();
+    context.textAlign = "left"; context.fillStyle = color;
+    context.font = "600 12px system-ui"; context.fillText(title, x + 7, y + 11);
+    context.font = "12px system-ui"; context.fillText(reference, x + 7, y + 27);
+    if (invalidatedBy) context.fillStyle = "#ffc45c";
+    if (anchorLabel) context.fillText(anchorLabel, x + 7, y + 43);
+    if (invalidatedBy) context.fillText(invalidatedBy, x + 7, y + 59);
+    return {middle:x+width/2, top:y+height/2, half:width/2, halfHeight:height/2};
   }
 
   function draw() {
@@ -256,7 +309,7 @@
     canvas.dataset.windowStart = String(model.windowStart);
     canvas.dataset.windowSize = String(model.windowSize);
     const panel = byId("#migrationPathPanel"); const expanded = panel?.classList.contains("chart-maximized") || globalObject.document.body?.dataset.chartOnly === "migration-path";
-    const cssWidth = host.clientWidth - 2; if (cssWidth < 1) return; const cssHeight = expanded ? Math.max(300, host.clientHeight - 2) : cssWidth < 680 ? 286 : 300; const ratio = Math.max(1, globalObject.devicePixelRatio || 1);
+    const cssWidth = host.clientWidth - 2; if (cssWidth < 1) return; const cssHeight = expanded ? Math.max(300, host.clientHeight - 2) : model.mssEvents.length && model.mssMode !== "off" ? 330 : cssWidth < 680 ? 286 : 300; const ratio = Math.max(1, globalObject.devicePixelRatio || 1);
     canvas.width = Math.round(cssWidth * ratio); canvas.height = Math.round(cssHeight * ratio); canvas.style.width = `${cssWidth}px`; canvas.style.height = `${cssHeight}px`;
     const context = canvas.getContext("2d"); context.setTransform(ratio, 0, 0, ratio, 0, 0); context.clearRect(0, 0, cssWidth, cssHeight);
     context.font = "12px system-ui"; context.textBaseline = "middle";
@@ -279,7 +332,9 @@
     const plot = { left: pad.left, right: pad.left + width, top: pad.top, bottom: pad.top + height };
     const overlay = mssGeometry(activeMss, model.records, records, x, y, plot);
     const mssColor = activeMss && mssPresentation(activeMss).color;
+    const eventMarkers = groupMssMarkers(displayed);
     delete canvas.dataset.brokenPivotPrice;
+    delete canvas.dataset.invalidationPivotPrice;
     delete canvas.dataset.mssCallout;
     delete canvas.dataset.mssReferenceStart;
     delete canvas.dataset.mssReferenceEnd;
@@ -301,98 +356,153 @@
       model.hits.push({ record: point.item, x: point.cx, y: point.cy, left: Math.min(point.cx - 10, bandEnd), right: Math.max(point.cx + 10, bandEnd), top: Math.min(top, bottom) - 18, bottom: Math.max(top, bottom) + 18 });
     });
 
-    context.setLineDash([7, 5]); context.strokeStyle = "#31e6b0"; context.lineWidth = 2;
+    context.setLineDash([5, 5]); context.strokeStyle = "#758799"; context.lineWidth = 1.25;
     positions.forEach((point, index) => { const previous = positions[index - 1]; if (!previous || previous.item.chainId !== point.item.chainId) return; context.beginPath(); context.moveTo(previous.cx, previous.cy); context.lineTo(point.cx, point.cy); context.stroke(); });
     context.setLineDash([]);
     const selectedVisible = displayed.some(event => event.canonical_event_id === activeMss?.canonical_event_id);
+    const callouts = [];
+    const overlays = [];
     for (const event of displayed.filter(event => !event.isInvalidation)) {
       const geometry = mssGeometry(event, model.records, records, x, y, plot);
       if (!geometry) continue;
       const focused = event.canonical_event_id === activeMss?.canonical_event_id;
-      const color = mssPresentation(event).color;
+      const {color, label} = mssPresentation(event);
+      const invalidated = event.validity === "INVALIDATED";
+      const referenceColor = invalidated ? "#ffc45c" : color;
+      const evidence = invalidated ? displayed.find(row => row.isInvalidation && row.mss_id === event.mss_id) || event : event;
       clipPlot();
-      context.globalAlpha = event.validity === "INVALIDATED" && !focused ? .38 : focused ? 1 : .78;
-      context.strokeStyle = color;
+      context.strokeStyle = referenceColor;
+      context.globalAlpha = event.validity === "UNRESOLVED" ? .55 : 1;
+      if (geometry.triggerReference) {
+        const line = geometry.triggerReference;
+        context.strokeStyle = color; context.globalAlpha = .8;
+        context.lineWidth = 1.3; context.setLineDash([2,4]);
+        context.beginPath(); context.moveTo(line.start,line.y); context.lineTo(line.end,line.y); context.stroke();
+        context.setLineDash([]); context.globalAlpha = 1; context.strokeStyle = referenceColor;
+        model.hits.push({event,reference:true,x:(line.start+line.end)/2,y:line.y,left:line.start,right:line.end,top:line.y-5,bottom:line.y+5});
+      }
       if (geometry.referenceLine) {
         const { start, end, y: levelY, price } = geometry.referenceLine;
         if (focused) {
-          canvas.dataset.brokenPivotPrice = price;
+          canvas.dataset.brokenPivotPrice = event.broken_reference?.midpoint;
+          canvas.dataset.invalidationPivotPrice = price;
           canvas.dataset.mssReferenceStart = String(start);
           canvas.dataset.mssReferenceEnd = String(end);
         }
-        context.lineWidth = focused ? 2 : 1.4;
-        context.setLineDash([5, 4]);
+        context.lineWidth = focused ? 2.5 : 1.8;
+        context.setLineDash(invalidated ? [] : [5, 4]);
         context.beginPath();
         context.moveTo(start, levelY);
         context.lineTo(end, levelY);
         context.stroke();
         context.setLineDash([]);
+        if (invalidated && geometry.endpointVisible) {
+          context.beginPath(); context.moveTo(end,levelY-4); context.lineTo(end,levelY+4); context.stroke();
+        }
+        model.hits.push({event:evidence, reference:true, x:(start+end)/2, y:levelY, left:start,right:end,top:levelY-5,bottom:levelY+5});
       }
       if (geometry.leg) {
         if (focused) canvas.dataset.mssIncomingLeg = "true";
-        context.lineWidth = focused ? 3.5 : 2.5;
+        context.strokeStyle = color;
+        context.globalAlpha = event.validity === "UNRESOLVED" ? .75 : 1;
+        context.lineWidth = focused ? 4 : 3;
         context.beginPath();
         context.moveTo(geometry.leg.from.x, geometry.leg.from.y);
         context.lineTo(geometry.leg.to.x, geometry.leg.to.y);
         context.stroke();
       }
       context.restore();
-    }
-    positions.forEach((point) => {
-      context.fillStyle = "#2be3aa";
-      context.beginPath();
-      context.arc(point.cx, point.cy, 6, 0, Math.PI * 2);
-      context.fill();
-      const broken = selectedVisible && point.item.event_key === activeMss?.brokenStateKey && overlay?.broken;
-      if (point.item !== model.selected && !broken) return;
-      context.strokeStyle = activeMss ? mssColor : "#fff";
-      context.lineWidth = activeMss ? 2.5 : 2;
-      context.beginPath();
-      context.arc(point.cx, point.cy, 9, 0, Math.PI * 2);
-      context.stroke();
-    });
-    const labels = [];
-    if (selectedVisible && overlay?.trigger) {
-      canvas.dataset.mssCallout = mssPresentation(activeMss).label;
-      clipPlot();
-      labels.push(drawMssCallout(context, overlay.trigger, activeMss, plot, positions, overlay.referenceLine?.y));
-      context.restore();
-    }
-    for (const event of displayed) {
-      const point = positions.find(p => p.item.event_key === event.stateKey);
-      if (!point) continue;
-      const px = point.cx, py = point.cy;
-      clipPlot();
-      context.fillStyle = event.isInvalidation ? "#ffc45c" : mssPresentation(event).color;
-      context.globalAlpha = event.validity === "INVALIDATED" && !event.isInvalidation ? .5 : 1;
-      context.beginPath();
-      context.moveTo(px, py - 7); context.lineTo(px + 7, py);
-      context.lineTo(px, py + 7); context.lineTo(px - 7, py); context.closePath();
-      context.fill();
-      if (model.activeMss?.canonical_event_id === event.canonical_event_id) {
-        context.strokeStyle = "#fff"; context.lineWidth = 2; context.stroke();
+      const line = geometry.referenceLine;
+      const point = invalidated && line ? {x:line.end,y:line.y} : geometry.trigger || (line && {x:line.end,y:line.y});
+      if (point) {
+        const title = label + (invalidated ? " Invalidated" : event.validity === "UNRESOLVED" ? " Unresolved" : "");
+        const exact = value => String(value).replace(/^-?\d+/, digits => digits.replace(/\B(?=(\d{3})+(?!\d))/g, ","));
+        const reference = `Broken ${event.broken_reference.type} · ${exact(event.broken_reference.midpoint)}`;
+        const anchor = event.invalidation_reference;
+        const anchorLabel = anchor ? `Invalidation ${anchor.type} #${anchor.sequence} · ${exact(anchor.midpoint)}` : event.lifecycle_version ? "Invalidation anchor unavailable" : null;
+        const invalidatedBy = invalidated && event.invalidation?.trigger?.sequence ? `Invalidated by #${event.invalidation.trigger.sequence}` : null;
+        context.font = "600 12px system-ui"; const titleWidth = context.measureText(title).width;
+        context.font = "12px system-ui";
+        const textWidth = Math.max(...[reference,anchorLabel,invalidatedBy].filter(Boolean).map(text=>context.measureText(text).width));
+        callouts.push({point,event:evidence,color,title,reference,anchorLabel,invalidatedBy,width:Math.ceil(Math.max(titleWidth,textWidth))+14,height:37+(anchorLabel?16:0)+(invalidatedBy?16:0),line,focused});
+        overlays.push({id:event.canonical_event_id,title,reference,anchorLabel,invalidatedBy,start:line?.start,end:line?.end,price:line?.price,triggerPrice:geometry.triggerReference?.price,invalidated,color:referenceColor});
       }
-      context.restore();
-      model.hits.unshift({record: point.item, event, x:px, y:py, left:px-8, right:px+8, top:py-8, bottom:py+8});
+    }
+    canvas.dataset.mssOverlays = JSON.stringify(overlays);
+    const renderedMarkers = [];
+    positions.forEach((point) => {
+      const group = eventMarkers.get(point.item.event_key);
+      const broken = selectedVisible && point.item.event_key === activeMss?.brokenStateKey && overlay?.broken;
+      const selectedEvent = group?.events.some(event => event.canonical_event_id === model.activeMss?.canonical_event_id);
+      const selectedState = point.item === model.selected;
+      const px = point.cx, py = point.cy;
+      context.fillStyle = group?.color || "#8193a5";
+      context.beginPath();
+      if (group) {
+        context.moveTo(px, py - 7); context.lineTo(px + 7, py);
+        context.lineTo(px, py + 7); context.lineTo(px - 7, py); context.closePath();
+      } else {
+        context.arc(px, py, 5, 0, Math.PI * 2);
+      }
+      context.fill();
+      if (selectedEvent || selectedState || broken) {
+        context.strokeStyle = broken ? mssColor : "#fff";
+        context.lineWidth = 2;
+        context.beginPath();
+        if (group) {
+          context.moveTo(px, py - 10); context.lineTo(px + 10, py);
+          context.lineTo(px, py + 10); context.lineTo(px - 10, py); context.closePath();
+        } else {
+          context.arc(px, py, 8, 0, Math.PI * 2);
+        }
+        context.stroke();
+      }
+      renderedMarkers.push({ state:point.item.event_key, sequence:point.item.sequence,
+        x:px, y:py, kind:group?.kind || "midpoint", color:group?.color || "#8193a5",
+        eventIds:group?.events.map(event => event.canonical_event_id) || [] });
+      // Keep every event selectable at the same coordinate, including an
+      // opposing trigger at an invalidating migration. Repeated taps cycle.
+      for (const event of group?.events || []) {
+        model.hits.unshift({record:point.item,event,x:px,y:py,left:px-8,right:px+8,top:py-8,bottom:py+8});
+      }
+    });
+    canvas.dataset.migrationMarkers = JSON.stringify(renderedMarkers);
+    const labels = [];
+    const boxes = placeMssCallouts(callouts, positions, plot);
+    canvas.dataset.mssLabels = JSON.stringify(boxes.map(({title, reference, anchorLabel, invalidatedBy, event, x, y, width, height}) => ({title, reference, anchorLabel, invalidatedBy, id:event.canonical_event_id, x, y, width, height})));
+    for (const box of boxes) {
+      labels.push(drawMssCallout(context, box));
+      model.hits.unshift({event:box.event,callout:true,x:box.x+box.width/2,y:box.y+box.height/2,left:box.x,right:box.x+box.width,top:box.y,bottom:box.y+box.height});
+      if (box.focused) canvas.dataset.mssCallout = box.title;
+    }
+    const overflow = byId("#migrationMssOverflow");
+    if (overflow) {
+      const unplaced = callouts.filter(item => !boxes.some(box => box.event.canonical_event_id === item.event.canonical_event_id));
+      overflow.hidden = !unplaced.length;
+      overflow.replaceChildren(...unplaced.map(item => {
+        const button = document.createElement("button");
+        button.type = "button"; button.className = "quiet-button";
+        button.textContent = [item.title,item.reference,item.anchorLabel,item.invalidatedBy].filter(Boolean).join(" · "); button.style.color = item.color;
+        button.onclick = () => model.onMssSelection ? model.onMssSelection(item.event) : showInvestigationSelection(item.event);
+        return button;
+      }));
     }
     context.font = "12px system-ui";
     const xPositions = positions.map((point) => point.cx);
     const markers = positions.map(({ item, cx, cy }) => ({
-      x: cx, y: cy, radius: item === model.selected || item.event_key === activeMss?.brokenStateKey ? 10 : 6,
+      x: cx, y: cy, radius: item === model.selected || item.event_key === activeMss?.brokenStateKey ? 10 : eventMarkers.has(item.event_key) ? 7 : 5,
     }));
     const candidates = positions.map((point, index) => {
       const pivot = structuralPivot(point.item);
-      const broken = selectedVisible && point.item.event_key === activeMss?.brokenStateKey && overlay?.broken ? activeMss.broken_reference.type : null;
       const selected = point.item === model.selected || model.selectedDevelopment?.pivot_event_key === point.item.event_key;
-      const side = ["LOW", "HL", "LL"].includes(broken || pivot?.type) ? 1 : -1;
-      const label = broken ? `Broken ${broken} · ${activeMss.broken_reference.midpoint}`
-        : pivot ? `${pivot.type}${pivot.maturity === "developing" ? "…" : ""} · #${point.item.sequence}` : `#${point.item.sequence}`;
+      const side = ["LOW", "HL", "LL", "EL"].includes(pivot?.type) ? 1 : -1;
+      const label = pivot ? `${pivot.type}${pivot.maturity === "developing" ? "…" : ""} · #${point.item.sequence}` : `#${point.item.sequence}`;
       return {
         index, label, side, x: point.cx, y: point.cy,
         half: context.measureText(label).width / 2,
-        priority: labelPriority(pivot, Boolean(broken || selected)),
-        preferred: pivot || broken ? point.cy + side * 19 : y(point.item.upper) - 13,
-        color: broken ? mssColor : selected || index === positions.length - 1 ? "#f4f8fb" : "#d3dde6",
+        priority: labelPriority(pivot, Boolean(selected)),
+        preferred: pivot ? point.cy + side * 19 : y(point.item.upper) - 13,
+        color: selected || index === positions.length - 1 ? "#f4f8fb" : "#d3dde6",
       };
     });
     const placed = placeStateLabels(candidates, markers, {
@@ -477,7 +587,12 @@
       const prior = records.findIndex((record) => record.event_key === model.records[model.windowStart]?.event_key);
       windowStart = prior >= 0 ? clampWindowStart(records.length, prior, windowSize) : latestWindowStart(records.length, windowSize);
     }
-    const selectedDevelopment = developments.find((item) => String(item.id) === params.get("development")) || null;
+    const developmentId = params.get("development");
+    const selectedDevelopment = developmentId ? (
+      developments.find((item) => String(item.id) === developmentId)
+      || [...(intelligence?.pivots || []), intelligence?.latest_development].find((item) => item?.development_id === developmentId)
+      || null
+    ) : null;
     const requestedEvent = params.get("migration_event") || selectedDevelopment?.pivot_event_key;
     const selected = preserve ? records.find((record) => record.event_key === model.selected?.event_key) || null
       : onSelection ? null : records.find((record) => record.event_key === requestedEvent) || records.at(-1) || null;
@@ -541,13 +656,16 @@
     if (fit) {
       fit.disabled = !model.mssEvents.length;
       fit.onclick = () => {
-        const keys = new Set(model.mssEvents.flatMap(event => [event.stateKey, event.brokenStateKey, event.previousStateKey, event.invalidatingStateKey, event.originalTriggerStateKey]));
+        const keys = new Set(model.mssEvents.flatMap(event => [event.stateKey, event.brokenStateKey, event.previousStateKey, event.invalidationStateKey, event.invalidatingStateKey, event.originalTriggerStateKey]));
         const indices = model.records.map((record, index) => keys.has(record.event_key) ? index : -1).filter(index => index >= 0);
         if (!indices.length) return;
+        // Active validity extends through the current observed migration, even
+        // when no later migration has invalidated the break.
+        if (model.mssEvents.some(event => event.validity === "INTACT")) indices.push(model.records.length - 1);
         model.windowStart = Math.min(...indices);
         model.windowSize = Math.max(2, Math.max(...indices) - model.windowStart + 1);
         model.windowStart = clampWindowStart(model.records.length, model.windowStart, model.windowSize);
-        model.priceZoom = 0; draw();
+        model.manualViewport = true; model.priceZoom = -1; draw();
       };
     }
     const canvas = byId("#migrationPathCanvas"); canvas.onclick = (event) => { if (model.suppressClick) { model.suppressClick = false; return; } const rect = canvas.getBoundingClientRect(); const hit = hitAt(event.clientX - rect.left, event.clientY - rect.top, true); if (hit?.event) { if (model.onMssSelection) model.onMssSelection(hit.event); else showInvestigationSelection(hit.event); } else if (hit) selectRecord(hit.record); else dismissDetail(); };
@@ -610,11 +728,13 @@
   function showInvestigationSelection(event, reveal = true) {
     model.selected = model.records.find((record) => record.event_key === event?.stateKey) || null;
     model.activeMss = event?.category === "MSS" ? event : null;
+    model.selectedDevelopment = event?.development_id ? event : null;
     const selected = model.records.indexOf(model.selected);
     const related = model.records.findIndex((record) => record.event_key === model.activeMss?.brokenStateKey);
     const previous = model.records.findIndex((record) => record.event_key === model.activeMss?.previousStateKey);
     const original = model.records.findIndex(record => record.event_key === model.activeMss?.originalTriggerStateKey);
-    const indices = [selected, related, previous, original].filter((index) => index >= 0);
+    const anchor = model.records.findIndex(record => record.event_key === model.activeMss?.invalidationStateKey);
+    const indices = [selected, related, previous, original, anchor].filter((index) => index >= 0);
     if (visibleRecords().length && indices.some((index) => index < model.windowStart || index >= model.windowStart + model.windowSize) && reveal) {
       const first = Math.min(...indices);
       const last = Math.max(...indices);
@@ -635,7 +755,7 @@
     if (model.generated) draw();
   }
 
-  const exported = { mssGeometry, sequenceWindow, showInvestigationSelection, activeInvestigation: () => model.activeMss, canHidePath, clampWindowStart, collisionAwareIndices, labelPriority, placeStateLabels, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
+  const exported = { placeMssCallouts, groupMssMarkers, mssGeometry, sequenceWindow, showInvestigationSelection, activeInvestigation: () => model.activeMss, canHidePath, clampWindowStart, collisionAwareIndices, labelPriority, placeStateLabels, countLabel, dismissDetail, latestWindowStart, linearPriceScale, migrationPricePrecision, prepareMigrationRecords, recordsInWindow, setData, setStructuralIntelligence };
   globalObject.edgeMigrationPath = exported;
   if (typeof module === "object" && module.exports) module.exports = exported;
 }(globalThis));

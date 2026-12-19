@@ -665,8 +665,9 @@
       row.tabIndex = 0;
       row.dataset.eventId = eventIdentity(item);
       const evidence = (unified && (item.broken_reference
-        ? `Broken ${item.broken_reference.type} · ${item.broken_reference.midpoint}`
+        ? `Broken ${item.broken_reference.type} · ${item.broken_reference.midpoint}${item.invalidation_reference ? ` · Invalidation ${item.invalidation_reference.type} ${item.invalidation_reference.midpoint}` : ""}`
         : item.opportunity_status ? item.opportunity_status.replaceAll("_", " ")
+          : item.development_id ? globalObject.edgeSymbolInvestigation.pivotProvenance(item)
           : item.deviation_pct != null ? `${Number(item.deviation_pct).toFixed(2)}% deviation` : null))
         || item.relationship
         || item.ipda_location_label
@@ -683,7 +684,7 @@
         timeCell,
         node("td", "", unified ? sharedCategory(item.category) : item._trackers?.join(" + ") || item.source_tracker),
         node("td", "", unified ? globalObject.edgeSymbolInvestigation.label(item) : item.event_type),
-        node("td", "", item.price ? price(item.price) : rangeText(item)),
+        node("td", "", item.development_id && item.price != null ? String(item.price) : item.price ? price(item.price) : rangeText(item)),
         node("td", "", evidence),
       );
       row.setAttribute("aria-label", `${item.event_type}; occurred ${observed}${boundary ? `; ${boundary}` : ""}`);
@@ -765,7 +766,7 @@
         componentState.rangeDays = days;
         componentState.viewport = createOpportunityViewport(detail, days);
         rangeButtons.forEach((item, value) => item.setAttribute("aria-pressed", String(value === days)));
-        options.onRangeChange?.(days);
+        options.onRangeChange?.(days, componentState.stdev);
         redraw();
       });
       rangeButtons.set(days, button);
@@ -1302,10 +1303,10 @@
       const coverage = globalObject.edgeGroupRadar?.verifiedCoverage(opportunities?.coverage);
       const summary = node("div", "group-evolution-help");
       summary.append(node("p", "", breadth?.evaluated
-        ? `Structure Breadth · ${["HH", "HL", "LH", "LL"].map((key) => `${key} ${breadth.counts[key]}`).join(" · ")}`
+        ? `Structure Breadth · ${["HH", "HL", "LH", "LL", "EH", "EL"].map((key) => `${key} ${breadth.counts[key] ?? "—"}`).join(" · ")}`
         : "Structure Breadth · Unavailable"),
-      node("p", "", coverage ? `Intact MSS Breadth · Bullish ${(opportunities.intact_symbol_counts || opportunities.opportunity_counts).BUY} · Bearish ${(opportunities.intact_symbol_counts || opportunities.opportunity_counts).SELL}`
-        : "Intact MSS Breadth · Unavailable"));
+      node("p", "", coverage ? `Active MSS Breadth · Bullish ${(opportunities.intact_symbol_counts || opportunities.opportunity_counts).BUY} · Bearish ${(opportunities.intact_symbol_counts || opportunities.opportunity_counts).SELL}`
+        : "Active MSS Breadth · Unavailable"));
       section.append(summary);
     }
     const grid = node("div", "group-evolution-grid");
@@ -1414,10 +1415,22 @@
       return ui?.symbolPath(symbol, { group, window, tab: event ? "map" : "structural", event, event_kind: eventKind })
         || `/mrz/symbols?${new URLSearchParams({ symbol, group, window })}`;
     };
-    const openCell = (symbol, event, eventKind) => {
+    const developmentWorkspaceHref = (item) => {
+      const member = Object.values(options.breadthMembers || {}).find((value) => value.symbol === item.symbol);
+      const matches = [member?.latest, ...(member?.earlier || [])].filter((event) => event
+        && item.maturity === "confirmed" && event.category === item.type
+        && event.midpoint === item.midpoint && parseTime(event.pivot_at) === parseTime(item.event_time));
+      if (matches.length === 1) {
+        const event = matches[0];
+        return ui.symbolPath(item.symbol, { group: String(report.group.id), window: report.window.key,
+          tab: "structural", development: event.development_id, instrument_id: member.instrument_id, ...event.confirmation });
+      }
+      return symbolWorkspaceHref(item.symbol, item.development_id);
+    };
+    const openCell = (symbol, event, eventKind, development) => {
       const cell = node("td", "");
       const open = node("a", "migration-evidence-link", "Open →");
-      open.href = symbolWorkspaceHref(symbol, event, eventKind);
+      open.href = development ? developmentWorkspaceHref(development) : symbolWorkspaceHref(symbol, event, eventKind);
       cell.append(open);
       return cell;
     };
@@ -1460,7 +1473,7 @@
         });
       } else if (kind === "development") {
         head.innerHTML = "<tr><th>Symbol</th><th>Development time</th><th>First known</th><th>Development</th><th>Maturity</th><th>Migration structure</th><th>Route hypothesis</th><th>Open</th></tr>";
-        events.forEach((item) => { const row = node("tr", ""); row.append(node("td", "migration-symbol", item.symbol), node("td", "", exactTime(item.event_time)), node("td", "", exactTime(item.first_known_time)), node("td", "", item.type || "Unavailable"), node("td", "", evidenceLabel(item.maturity)), node("td", "", item.migration_structure_label || "Undetermined"), node("td", "", item.route_hypothesis_label || "Unresolved"), openCell(item.symbol, item.development_id)); body.append(row); });
+        events.forEach((item) => { const row = node("tr", ""); row.append(node("td", "migration-symbol", item.symbol), node("td", "", exactTime(item.event_time)), node("td", "", exactTime(item.first_known_time)), node("td", "", item.type || "Unavailable"), node("td", "", evidenceLabel(item.maturity)), node("td", "", item.migration_structure_label || "Undetermined"), node("td", "", item.route_hypothesis_label || "Unresolved"), openCell(item.symbol, item.development_id, undefined, item)); body.append(row); });
       } else {
         head.innerHTML = "<tr><th>Symbol</th><th>Migration time</th><th>Previous MRZ</th><th>Successor MRZ</th><th>Previous midpoint</th><th>Successor midpoint</th><th>Direction</th><th>Open</th></tr>";
         events.forEach((item) => { const row = node("tr", ""); row.append(node("td", "migration-symbol", item.symbol), node("td", "", exactTime(item.occurred_at)), node("td", "", item.old_lower != null && item.old_upper != null ? `${price(item.old_lower)}–${price(item.old_upper)}` : "Unavailable"), node("td", "", item.new_lower != null && item.new_upper != null ? `${price(item.new_lower)}–${price(item.new_upper)}` : "Unavailable"), node("td", "", item.old_midpoint != null ? price(item.old_midpoint) : "Unavailable"), node("td", "", item.new_midpoint != null ? price(item.new_midpoint) : "Unavailable"), node("td", `migration-direction ${item.direction || direction}`, directionLabels[item.direction] || directionLabels[direction]), openCell(item.symbol, item.event_key, "MRZ_MIGRATED")); body.append(row); });
@@ -1521,6 +1534,7 @@
       && ["HL", "HH"].includes(item.type);
     const accumulationCount = developments.filter((item) => ["HH", "HL"].includes(item.type)).length;
     const distributionCount = developments.filter((item) => ["LH", "LL"].includes(item.type)).length;
+    const equalCount = developments.filter((item) => ["EH", "EL"].includes(item.type) && item.maturity === "confirmed").length;
     const focus = !trackerAvailable("development")
       ? { label: "Evidence Unavailable", tone: "none", summary: "Structural development evidence is unavailable for the selected period." }
       : accumulationCount && distributionCount
@@ -1529,6 +1543,7 @@
         ? { label: "Accumulation Focus", tone: "accumulation", summary: `${accumulationCount} qualifying new accumulation ${accumulationCount === 1 ? "development" : "developments"}.` }
         : distributionCount
           ? { label: "Distribution Focus", tone: "distribution", summary: `${distributionCount} qualifying new distribution ${distributionCount === 1 ? "development" : "developments"}.` }
+          : equalCount ? { label: "Equal Levels", tone: "none", summary: `${equalCount} confirmed equal-level ${equalCount === 1 ? "development" : "developments"}.` }
           : { label: "No New Structural Developments", tone: "none", summary: "No qualifying development became known in the selected period." };
     const developmentWrap = node("section", "group-structural-developments");
     const developmentTitle = node("header", "structural-development-heading");
@@ -1547,12 +1562,12 @@
       const accumulationCandidate = isAccumulationCandidate(item);
       const distributionCandidate = item.migration_structure === "transitional" && String(item.route_hypothesis || "").startsWith("STR_SUPPORTIVE") && ["LH", "LL"].includes(item.type);
       const distributionActive = item.migration_structure === "descending" && item.route_hypothesis === "STR_SUPPORTIVE";
-      const opportunity = accumulationCandidate ? "Accumulation Candidate" : distributionCandidate ? "Distribution Candidate" : distributionActive ? "Distribution (active)" : item.migration_structure === "ascending" ? "Accumulation" : "Monitor";
+      const opportunity = ["EH", "EL"].includes(item.type) ? "Monitor" : accumulationCandidate ? "Accumulation Candidate" : distributionCandidate ? "Distribution Candidate" : distributionActive ? "Distribution (active)" : item.migration_structure === "ascending" ? "Accumulation" : "Monitor";
       const developmentNames = { HH: "Higher high", HL: "Higher low", LH: "Lower high", LL: "Lower low", HIGH: "High", LOW: "Low", EH: "Equal high", EL: "Equal low" };
       const maturity = item.maturity === "developing" ? "developing" : "confirmed";
       const row = node("tr", accumulationCandidate ? "accumulation-candidate" : "");
       const open = node("a", "group-transition-open", "Open →");
-      open.href = symbolWorkspaceHref(item.symbol, item.development_id);
+      open.href = developmentWorkspaceHref(item);
       const evidenceCell = node("td", ""); evidenceCell.append(open);
       const opportunityCell = node("td", ""); opportunityCell.append(node("span", `opportunity-label ${opportunity.toLowerCase().replaceAll(" ", "-").replace(/[()]/g, "")}`, opportunity));
       row.append(node("td", "symbol", item.symbol), node("td", "development", `${developmentNames[item.type] || item.type} (${item.type}) — ${maturity}`), node("td", `structure ${item.migration_structure}`, item.migration_structure_label), node("td", "hypothesis", item.route_hypothesis_label), opportunityCell, evidenceCell);
@@ -1628,7 +1643,7 @@
       timelineMode: "key", timelineExpanded: false, timelineCollapsed: false,
       viewport: null, selected: null, pointers: new Map(), maximized: false,
     };
-    const filterNames = [["all", "All Events"], ["key", "Key Events"], ...["NM", "ACT", "MRZ", "STDEV", "MSS", "HH", "HL", "LH", "LL"].map((key) => [key, key === "MRZ" ? "MIG" : key])];
+    const filterNames = [["all", "All Events"], ["key", "Key Events"], ...["NM", "ACT", "MRZ", "STDEV", "MSS", "HH", "HL", "LH", "LL", "EH", "EL"].map((key) => [key, key === "MRZ" ? "MIG" : key])];
 
     function renderTimelineSection(focusSelected = false) {
       const section = node("section", "opportunity-event-timeline panel");

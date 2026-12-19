@@ -430,6 +430,22 @@ async function testServiceWorkerPushAndClick() {
   assert.equal(readRequests.length, 6);
   assert.equal(JSON.parse(readRequests.at(-1).options.body).source_event_key, stdevEvent);
 
+  for (const kind of ["EH","EL"]) {
+    const identity = "SD:"+"b".repeat(24);
+    const native = "SD:"+ (kind==="EH"?"c":"d").repeat(24);
+    const equalPath = "/mrz/symbols?" + new URLSearchParams({symbol:"QAEQUAL",tab:"map",development:identity,event:identity,
+      event_kind:`STRUCTURAL_${kind}_CONFIRMED`,checkpoint,instrument_id:instrument});
+    const notice = await push({event_type:"STRUCTURAL_DEVELOPMENT",event_id:native,source_event_key:native,
+      title:`QAEQUAL · Equal level (${kind}) confirmed`,body:"Confirmed · Pivot 144.15",destination:equalPath});
+    assert.equal(notice.options.tag,"edge-mrz:"+native);
+    assert.equal(notice.options.data.destination,equalPath);
+    assert.equal(safeNotificationPath(equalPath,"https://edge.example.test"),equalPath);
+    assert.equal(context.safeNotificationPath(equalPath.replace("%3A73","%3A0")),"/");
+    await click(notice);
+    assert.equal(new URL(opened.at(-1)).searchParams.get("development"),identity);
+    assert.equal(JSON.parse(readRequests.at(-1).options.body).source_event_key,native);
+  }
+
 }
 
 async function main() {

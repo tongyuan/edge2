@@ -94,7 +94,7 @@
       query.set("view_end", String(Math.round(viewEnd)));
     }
     if (context.selectedEventId) query.set("event", String(context.selectedEventId));
-    if (context.stdev?.enabled) query.set("stdev", "1");
+    if (context.stdev) query.set("stdev", context.stdev.enabled ? "1" : "0");
     if (context.stdev?.timeframe) query.set("stdev_timeframe", context.stdev.timeframe);
     if (context.stdev?.depth) query.set("stdev_depth", context.stdev.depth);
     if (context.returnUrl && String(context.returnUrl).startsWith("/")) query.set("return", context.returnUrl);

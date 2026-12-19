@@ -7,7 +7,7 @@ from app.cel import Checkpoint
 from app.cel_opportunities import OpportunityEvidence, location
 from app.cel_replay import CanonicalReplay
 from app.dhr_capture import not_recovered_source
-from app.unified_mss import UnifiedMssEvidence
+from app.unified_mss import ANCHOR_UNAVAILABLE, LIFECYCLE_VERSION, UnifiedMssEvidence
 from app.validation import normalize_symbol
 
 
@@ -108,15 +108,22 @@ def invalidations_enabled(cursor):
 
 
 def record_invalidations(cursor, checkpoint, trigger, evaluation):
-    if not invalidations_enabled(cursor) or evaluation["coverage"]["status"] != "available":
+    if not invalidations_enabled(cursor) or set(evaluation["coverage"]["reasons"]) - {ANCHOR_UNAVAILABLE}:
         return
     for event in evaluation["invalidation_events"]:
         current = event["trigger"]
         original = event["original_trigger"]
         pivot = event["broken_pivot"]
+        anchor = event.get("invalidation_pivot")
+        if event.get("lifecycle_version") != LIFECYCLE_VERSION or not anchor:
+            continue
+        confirmation = anchor["confirmation"]
         if (current["version_id"] != trigger["version_id"]
                 or not original["version_id"] or not pivot["version_id"]
-                or not original["publication_no"] or original["publication_no"] >= checkpoint.publication_no):
+                or not anchor["version_id"] or not confirmation["version_id"]
+                or not anchor["publication_no"] or not confirmation["publication_no"]
+                or not original["publication_no"] or original["publication_no"] >= checkpoint.publication_no
+                or not anchor["publication_no"] <= confirmation["publication_no"] <= original["publication_no"]):
             continue
         # Capture-time authorization is independent of the original break's
         # eligibility. An old MSS can be invalidated by a genuinely new migration.
@@ -145,7 +152,8 @@ def record_invalidations(cursor, checkpoint, trigger, evaluation):
                 checkpoint.epoch_id, checkpoint.publication_no, Json(event), trigger["event_id"],
                 trigger["symbol"], trigger["recorded_at"], pivot["midpoint"],
                 Json({"original_mss_id": event["mss_id"], "original_occurred_at": event["original_occurred_at"],
-                      "migration_sequence": current["sequence"], "migration_midpoint": current["midpoint"]}),
+                      "migration_sequence": current["sequence"], "migration_midpoint": current["midpoint"],
+                      "invalidation_pivot": anchor, "lifecycle_version": LIFECYCLE_VERSION}),
             ))
 
 
