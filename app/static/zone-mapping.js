@@ -272,14 +272,15 @@
       && event.route === record.route && timestamp(event.effective_at) === record.occurred ? record : null;
   }
 
-  const pivotTypes = new Set(["HIGH", "LOW", "HH", "HL", "LH", "LL"]);
-  const pivotFamily = (type) => ["HIGH", "HH", "LH"].includes(type) ? "high" : "low";
+  const pivotTypes = new Set(["HIGH", "LOW", "HH", "HL", "LH", "LL", "EH", "EL"]);
+  const pivotFamily = (type) => ["HIGH", "HH", "LH", "EH"].includes(type) ? "high" : "low";
   const pivotId = (zoneId, type) => `p:${zoneId}:${pivotFamily(type)}`;
 
   function qualifiedPivots(intelligence) {
     const pivots = new Map();
     for (const pivot of [...(intelligence?.pivots || []), intelligence?.latest_development]) {
       if (!pivotTypes.has(pivot?.type) || !["confirmed", "developing"].includes(pivot.maturity)) continue;
+      if (["EH", "EL"].includes(pivot.type) && pivot.maturity !== "confirmed") continue;
       const previous = pivots.get(pivot.pivot_event_key);
       if (!previous || previous.maturity === "developing") pivots.set(pivot.pivot_event_key, pivot);
     }
@@ -423,6 +424,7 @@
     }
     for (const row of records.P.values()) {
       if (records.Z.get(row[2])?.[2] !== "MRZ" || !pivotTypes.has(row[3])
+        || row[1] !== pivotId(row[2], row[3])
         || !["confirmed", "developing"].includes(row[4]) || !fixedTime(row[5])
         || [6,7].some((index) => row[index] !== null && !fixedTime(row[index]))) invalid("pivot reference");
     }

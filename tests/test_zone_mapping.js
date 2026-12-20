@@ -232,6 +232,32 @@ test("a pivot keeps its identity as replay advances from developing to confirmed
   assert.deepEqual(after.slice(4, 7), ["confirmed", mapping.timestamp(occurred), mapping.timestamp(later)]);
 });
 
+test("Copy Mapping exports confirmed equal extrema with the existing family identity and exact evidence", () => {
+  for (const [type, family, midpoint, upper, lower, original] of [
+    ["EH", "high", "3703.3325", "3704", "3702.665", "HH"],
+    ["EL", "low", "0.46495", "0.465", "0.4649", "LL"],
+  ]) {
+    const candidate = { ...row("equal"), price: midpoint, upper_bound: upper, lower_bound: lower,
+      version_id: "anchor-version" };
+    const make = (classification, maturity) => scope([candidate], {
+      aliases: { equal: "logical-equal" }, checkpoint: "seal:24",
+      intelligence: { pivots: [{ pivot_event_key: "equal", type: classification, maturity,
+        event_time: occurred, confirmation_occurred_at: later, confirmation_time: later,
+        confirmation_version_id: "confirmation-version", verification: "verified_inputs" }] },
+    });
+    const before = mapping.serialize(make(original, "confirmed"), { now: fixed });
+    const after = mapping.serialize(make(type, "confirmed"), { now: fixed });
+    assert.deepEqual(records(after), records(before));
+    const pivotLine = result => result.text.split("\n").find(line => line.startsWith("P|"));
+    const equal = pivotLine(after).split("|");
+    assert.deepEqual(equal, ["P", `p:m:logical-equal:${family}`, "m:logical-equal", type,
+      "confirmed", mapping.timestamp(occurred), mapping.timestamp(later), mapping.timestamp(later),
+      "anchor-version", "confirmation-version", "checkpoint", "seal:24", "verified_inputs"]);
+    assert.equal(pivotLine(before).replace(`|${original}|`, `|${type}|`), pivotLine(after));
+    assert.equal(mapping.serialize(make(type, "developing"), { now: fixed }).pivotCount, 0);
+  }
+});
+
 test("oversized full snapshots retain every drawable zone", () => {
   const evidence = scope(Array.from({ length: 400 }, (_, index) => row(`instrument-zone-${index}`)));
   const serialized = mapping.serialize(evidence, { now: fixed });
@@ -262,6 +288,20 @@ test("v3 exact MSS selections share stable FULL identities and deduplicate canon
       assert.equal(selected.C.get(event[4])[6], "81691.24");
       assert.equal(selected.C.get(event[6])[6], "81702.915");
     }
+  }
+});
+
+test("unified export validation accepts equal pivots and rejects swapped families", () => {
+  const original = sample("full-BTCUSDT");
+  const equal = original.replace(/^(P\|[^\n]+?\|)HIGH\|confirmed\|/m, "$1EH|confirmed|")
+    .replace(/^(P\|[^\n]+?\|)LOW\|confirmed\|/m, "$1EL|confirmed|");
+  const { records: validated } = mapping.validateUnified(equal, "BTCUSDT");
+  for (const [type, family, wrong] of [["EH", "high", "low"], ["EL", "low", "high"]]) {
+    const pivot = [...validated.P.values()].find(row => row[3] === type);
+    assert.ok(pivot);
+    assert.equal(pivot[1], `p:${pivot[2]}:${family}`);
+    assert.throws(() => mapping.validateUnified(equal.replace(`P|${pivot[1]}|`, `P|p:${pivot[2]}:${wrong}|`),
+      "BTCUSDT"), /pivot reference/);
   }
 });
 

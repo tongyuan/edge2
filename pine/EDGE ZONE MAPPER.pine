@@ -1,5 +1,5 @@
 //@version=6
-indicator("EDGE Zone Mapper V1.5.6", shorttitle="EDGE ZM", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
+indicator("EDGE Zone Mapper V1.5.7", shorttitle="EDGE ZM", overlay=true, max_boxes_count=500, max_lines_count=500, max_labels_count=500)
 
 // EDGE is the intelligence engine. Pine renders its exported evidence only.
 // EDGEZM v1/v2/v3/v4/v5; canonical MSS evidence; absolute timestamps; no price-derived pivots.
@@ -17,7 +17,7 @@ bool showActive = input.bool(true, "Active MRZ", group=GV)
 bool showHistory = input.bool(true, "Historical MRZ", group=GV)
 bool showNM = input.bool(true, "Near Miss", group=GV)
 bool showMid = input.bool(true, "Midpoint", group=GV)
-bool showStructure = input.bool(true, "Structural labels (HH / HL / LH / LL)", group=GV)
+bool showStructure = input.bool(true, "Structural labels", group=GV, tooltip="Show confirmed HH, HL, LH, LL, EH and EL labels. Initial and developing pivots retain their separate display settings.")
 bool showInitial = input.bool(false, "Initial HIGH / LOW", group=GV)
 bool showDeveloping = input.bool(false, "Developing pivots", group=GV)
 bool showMSS = input.bool(true, "Show MSS (FULL)", group=GV, tooltip="Hide FULL MSS labels, trigger connections and reference lines. An enabled SELECTED MSS remains independently visible.")
@@ -391,8 +391,8 @@ f_pivot(array<string> a, string row) =>
     string sc = array.get(a, 10)
     string cp = array.get(a, 11)
     string verification = array.get(a, 12)
-    bool highFamily = cls == "HIGH" or cls == "HH" or cls == "LH"
-    bool lowFamily = cls == "LOW" or cls == "HL" or cls == "LL"
+    bool highFamily = cls == "HIGH" or cls == "HH" or cls == "LH" or cls == "EH"
+    bool lowFamily = cls == "LOW" or cls == "HL" or cls == "LL" or cls == "EL"
     f_require(highFamily or lowFamily, "Unsupported pivot classification.")
     f_require(id == "p:" + zid + (highFamily ? ":high" : ":low") and zid != "~", "Invalid pivot identity.")
     f_require(maturity == "confirmed" or maturity == "developing", "Unsupported pivot maturity.")
@@ -980,7 +980,7 @@ f_drawPivot(Pivot pv, Zone z) =>
     color col = pv.cls == "HH" or pv.cls == "HL" ? bullColor : pv.cls == "LH" or pv.cls == "LL" ? bearColor : color.gray
     string caption = pv.cls + (pv.maturity == "developing" ? "*" : "")
     string tip = pv.cls + " · " + pv.maturity + " · " + pv.verification
-    bool highSide = pv.cls == "HIGH" or pv.cls == "HH" or pv.cls == "LH"
+    bool highSide = pv.cls == "HIGH" or pv.cls == "HH" or pv.cls == "LH" or pv.cls == "EH"
     bool outside = f_thin(z)
     float y = highSide ? z.upper : z.lower
     string style = highSide ? (outside ? label.style_label_down : label.style_label_up) : (outside ? label.style_label_up : label.style_label_down)
